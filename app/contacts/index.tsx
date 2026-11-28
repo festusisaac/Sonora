@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, TextInput, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, TextInput, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import {
@@ -21,6 +21,7 @@ import { ProactiveGuidance } from '../../src/services/ai/proactiveGuidance';
 import { useWalletStore } from '../../src/store/walletStore';
 import { StellarTransactionHistoryService } from '../../src/services/stellar/stellarTransactionHistoryService';
 import { colors } from '../../src/theme/colors';
+import { SonoraAlert } from '../../src/components/sonora/Dialog';
 
 function initials(name: string): string {
   return name
@@ -32,6 +33,7 @@ function initials(name: string): string {
 }
 
 /** 32 Contacts */
+
 export default function ContactsScreen() {
   // Arriving from the QR scanner with an address already read
   const params = useLocalSearchParams<{ address?: string; fromScan?: string }>();
@@ -147,7 +149,7 @@ export default function ContactsScreen() {
   };
 
   const more = (c: Contact) => {
-    Alert.alert(c.name, `Address ending in ${c.address.slice(-4)}`, [
+    SonoraAlert.alert(c.name, `Address ending in ${c.address.slice(-4)}`, [
       {
         text: 'Copy address',
         onPress: async () => {

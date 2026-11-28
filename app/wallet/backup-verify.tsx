@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Alert, Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 import { router } from 'expo-router';
 import { ScreenReaderAnnouncement } from '../../src/components/accessibility/ScreenReaderAnnouncement';
 import { useWallet } from '../../src/hooks/useWallet';
@@ -16,6 +16,7 @@ import { colors } from '../../src/theme/colors';
 import { Screen, StepHeader, SText, SectionLabel, Notice, IconSquareButton } from '../../src/components/sonora/Primitives';
 import { Button } from '../../src/components/sonora/Button';
 import { Icon } from '../../src/components/sonora/Icon';
+import { SonoraAlert } from '../../src/components/sonora/Dialog';
 
 export default function BackupVerifyScreen() {
   const { createBackupChallenge, verifyBackup, isLoading } = useWallet();
@@ -99,10 +100,10 @@ export default function BackupVerifyScreen() {
             }, 500);
           }
         } catch {
-          Alert.alert('Error', 'Could not initialize backup challenge.');
+          SonoraAlert.alert('Error', 'Could not initialize backup challenge.');
         }
       } else {
-        Alert.alert('No Wallet Found', 'No wallet found to verify.', [
+        SonoraAlert.alert('No Wallet Found', 'No wallet found to verify.', [
           { text: 'Go Back', onPress: () => router.back() },
         ]);
       }

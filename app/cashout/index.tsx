@@ -1,12 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, ScrollView, StyleSheet, TextInput, View } from 'react-native';
-import { ScreenHeader } from '../../src/components/sonora/Primitives';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { AppState, StyleSheet, TextInput, View } from 'react-native';
+import { Screen, ScreenHeader, SText, SectionLabel, Notice } from '../../src/components/sonora/Primitives';
+import { Button } from '../../src/components/sonora/Button';
+import { Icon } from '../../src/components/sonora/Icon';
 import { router } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
-import { AccessibleButton } from '../../src/components/common/AccessibleButton';
-import { AccessibleText } from '../../src/components/common/AccessibleText';
-import { Card } from '../../src/components/common/Card';
 import { ScreenReaderAnnouncement } from '../../src/components/accessibility/ScreenReaderAnnouncement';
 import {
   AnchorEndpoints,
@@ -24,7 +22,6 @@ import { useAIStore } from '../../src/store/aiStore';
 import { ENV } from '../../src/config/env';
 import { AssetIdentifier } from '../../src/types/transaction.types';
 import { colors } from '../../src/theme/colors';
-import { spacing } from '../../src/theme/spacing';
 
 type Phase = 'intro' | 'starting' | 'in_form' | 'awaiting_payment' | 'processing' | 'done' | 'failed';
 
@@ -217,162 +214,161 @@ export default function CashOutScreen() {
 
   const busy = phase === 'starting';
   const active = phase !== 'intro' && phase !== 'done' && phase !== 'failed';
+  const currentIndex = STEPS.findIndex((s) => s.phase.includes(phase));
 
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <ScreenReaderAnnouncement message={announcement} />
-      <ScrollView contentContainerStyle={styles.container}>
-        <ScreenHeader title="Cash out." showTestnet />
-        <AccessibleText variant="body" style={styles.subtitle}>
-          Send USDC or XLM to a provider who pays it into your bank account. This uses Stellar&apos;s test provider on Testnet, so no real money moves.
-        </AccessibleText>
-
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardTitle}>
-            WHAT TO CASH OUT
-          </AccessibleText>
-          <View style={styles.row}>
-            <AccessibleButton
-              label="USDC"
-              accessibilityHint="Cash out USDC"
-              variant={assetCode === 'USDC' ? 'primary' : 'secondary'}
-              onPress={() => setAssetCode('USDC')}
-              disabled={active}
-              style={styles.flexBtn}
+    <Screen
+      footer={
+        <View style={styles.footer}>
+          {phase === 'intro' || phase === 'failed' ? (
+            <Button
+              label={phase === 'failed' ? 'Try cash-out again' : 'Start cash-out'}
+              size="large"
+              icon="fingerprint"
+              loading={busy}
+              accessibilityHint="Signs in to the provider with your fingerprint, then opens their bank details form"
+              onPress={() => void handleStart()}
             />
-            <AccessibleButton
-              label="XLM"
-              accessibilityHint="Cash out XLM"
-              variant={assetCode === 'XLM' ? 'primary' : 'secondary'}
-              onPress={() => setAssetCode('XLM')}
-              disabled={active}
-              style={styles.flexBtn}
-            />
-          </View>
-          <AccessibleText variant="label" style={styles.inputLabel}>
-            AMOUNT ({CashOutService.LIMITS.min} to {CashOutService.LIMITS.max} {assetCode})
-          </AccessibleText>
-          <TextInput
-            style={styles.input}
-            value={amount}
-            onChangeText={setAmount}
-            keyboardType="decimal-pad"
-            editable={!active}
-            accessibilityLabel={`Amount to cash out, between ${CashOutService.LIMITS.min} and ${CashOutService.LIMITS.max} ${assetCode}`}
-          />
-        </Card>
-
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardTitle}>
-            STEPS
-          </AccessibleText>
-          {STEPS.map((step) => {
-            const current = step.phase.includes(phase);
-            return (
-              <AccessibleText
-                key={step.label}
-                variant="body"
-                style={[styles.step, current && styles.stepCurrent]}
-                accessibilityLabel={`${step.label}${current ? ', current step' : ''}`}
-              >
-                {current ? '▶ ' : ''}
-                {step.label}
-              </AccessibleText>
-            );
-          })}
-          {statusText ? (
-            <AccessibleText variant="body" style={styles.status}>
-              {statusText}
-            </AccessibleText>
           ) : null}
-        </Card>
+          {phase === 'in_form' ? (
+            <Button label="Reopen provider form" variant="secondary" onPress={() => void handleReopenForm()} />
+          ) : null}
+          {phase === 'done' ? (
+            <Button label="Back to wallet" size="large" onPress={() => router.replace('/wallet')} />
+          ) : null}
+        </View>
+      }
+    >
+      <ScreenReaderAnnouncement message={announcement} />
+      <ScreenHeader title="Cash out." showTestnet />
+      <SText size={18} color={colors.textBody} lineHeight={27}>
+        Send USDC or XLM to a provider who pays it into your bank account. This uses Stellar&apos;s test provider, so no real money moves.
+      </SText>
 
-        {phase === 'intro' || phase === 'failed' ? (
-          <AccessibleButton
-            label={phase === 'failed' ? 'Try Cash-Out Again' : 'Start Cash-Out'}
-            accessibilityHint="Signs in to the provider with your fingerprint, then opens their bank details form"
-            onPress={handleStart}
-            loading={busy}
-            style={styles.primaryBtn}
-          />
-        ) : null}
+      <View style={styles.card}>
+        <SectionLabel>WHAT TO CASH OUT</SectionLabel>
+        <View accessibilityRole="radiogroup" accessibilityLabel="Asset" style={styles.row10}>
+          {(['USDC', 'XLM'] as const).map((code) => (
+            <Button
+              key={code}
+              label={code}
+              variant={assetCode === code ? 'dark' : 'secondary'}
+              size="compact"
+              disabled={active}
+              accessibilityLabel={`${code}${assetCode === code ? ', selected' : ''}`}
+              onPress={() => setAssetCode(code)}
+              style={styles.flex}
+            />
+          ))}
+        </View>
+        <SText size={14} weight="600">
+          Amount ({CashOutService.LIMITS.min} to {CashOutService.LIMITS.max} {assetCode})
+        </SText>
+        <TextInput
+          style={styles.amount}
+          value={amount}
+          onChangeText={setAmount}
+          keyboardType="decimal-pad"
+          editable={!active}
+          accessibilityLabel={`Amount to cash out, between ${CashOutService.LIMITS.min} and ${CashOutService.LIMITS.max} ${assetCode}`}
+        />
+      </View>
 
-        {phase === 'in_form' ? (
-          <AccessibleButton
-            label="Reopen Provider Form"
-            accessibilityHint="Opens the provider's bank details form again"
-            variant="secondary"
-            onPress={handleReopenForm}
-            style={styles.primaryBtn}
-          />
-        ) : null}
+      <View accessibilityLabel="Cash-out progress" style={styles.card}>
+        <SectionLabel>STEPS</SectionLabel>
+        {STEPS.map((step, i) => {
+          const done = phase === 'done' || (currentIndex > -1 && i < currentIndex);
+          const current = i === currentIndex && phase !== 'done';
+          return (
+            <View
+              key={step.label}
+              accessible={true}
+              accessibilityLabel={`${step.label.replace(/^\d\.\s*/, '')}: ${done ? 'done' : current ? 'in progress' : 'waiting'}`}
+              style={styles.stepRow}
+            >
+              {done ? (
+                <View style={styles.stepDone}>
+                  <Icon name="check" size={16} color={colors.yellow} strokeWidth={3} />
+                </View>
+              ) : current ? (
+                <View style={styles.stepNow}>
+                  <View style={styles.stepNowDot} />
+                </View>
+              ) : (
+                <View style={styles.stepWait} />
+              )}
+              <SText
+                size={16}
+                weight={current ? '700' : '400'}
+                color={done || current ? colors.black : colors.secondary}
+                lineHeight={22}
+                style={styles.flex}
+              >
+                {step.label.replace(/^\d\.\s*/, '')}
+              </SText>
+            </View>
+          );
+        })}
+      </View>
 
-        {phase === 'done' ? (
-          <AccessibleButton
-            label="Done"
-            accessibilityHint="Returns to your wallet"
-            onPress={() => router.replace('/wallet' as any)}
-            style={styles.primaryBtn}
-          />
-        ) : null}
-      </ScrollView>
-    </SafeAreaView>
+      {statusText ? (
+        <Notice
+          kind={phase === 'failed' ? 'danger' : phase === 'done' ? 'dashed' : 'dark'}
+          icon={phase === 'failed' ? 'alert' : phase === 'done' ? 'check' : 'info'}
+        >
+          {statusText}
+        </Notice>
+      ) : null}
+
+      <Notice kind="warning" icon="alert">
+        The provider&apos;s form is run by them, not SONORA, and may not work fully with your screen reader. SONORA keeps checking and tells you when it is ready.
+      </Notice>
+    </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: colors.milky,
-  },
-  container: {
-    padding: spacing.lg,
-    paddingBottom: spacing.xxl,
-  },
-  title: {
-    marginBottom: spacing.sm,
-  },
-  subtitle: {
-    marginBottom: spacing.lg,
-  },
+  flex: { flex: 1 },
+  footer: { paddingHorizontal: 20, paddingBottom: 16, paddingTop: 8, gap: 10 },
+  row10: { flexDirection: 'row', gap: 10 },
   card: {
-    marginBottom: spacing.md,
+    gap: 12,
+    padding: 16,
+    borderRadius: 20,
+    backgroundColor: colors.white,
+    borderWidth: 1.5,
+    borderColor: colors.border,
   },
-  cardTitle: {
-    marginBottom: spacing.sm,
-  },
-  row: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  flexBtn: {
-    flex: 1,
-  },
-  inputLabel: {
-    marginTop: spacing.md,
-    marginBottom: spacing.xs,
-  },
-  input: {
-    minHeight: 56,
+  amount: {
+    minHeight: 64,
+    borderRadius: 16,
     borderWidth: 2,
     borderColor: colors.black,
-    borderRadius: 12,
     backgroundColor: colors.white,
-    paddingHorizontal: spacing.md,
-    fontSize: 20,
+    paddingHorizontal: 14,
+    fontSize: 28,
     color: colors.black,
+    fontFamily: 'Inter_800ExtraBold',
   },
-  step: {
-    marginBottom: spacing.sm,
+  stepRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
+  stepDone: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: colors.black,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  stepCurrent: {
-    fontWeight: '700',
+  stepNow: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: 3,
+    borderColor: colors.yellow,
+    backgroundColor: colors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  status: {
-    marginTop: spacing.sm,
-    fontWeight: '600',
-  },
-  primaryBtn: {
-    marginTop: spacing.md,
-  },
+  stepNowDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.black },
+  stepWait: { width: 32, height: 32, borderRadius: 16, borderWidth: 2, borderStyle: 'dashed', borderColor: colors.disabled },
 });

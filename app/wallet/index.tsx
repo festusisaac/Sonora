@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import {
@@ -25,6 +25,8 @@ import { ProactiveGuidance } from '../../src/services/ai/proactiveGuidance';
 import { colors } from '../../src/theme/colors';
 
 /** Wallet overview — balance, actions, address, USDC and test funds */
+import { SonoraAlert } from '../../src/components/sonora/Dialog';
+
 export default function WalletScreen() {
   const {
     publicKey,
@@ -143,7 +145,7 @@ export default function WalletScreen() {
   };
 
   const handleDisconnect = () => {
-    Alert.alert(
+    SonoraAlert.alert(
       'Disconnect Wallet',
       'Are you sure you want to remove this wallet from your device? Ensure you have backed up your 24-word recovery phrase.',
       [

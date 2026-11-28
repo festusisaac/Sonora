@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Alert, Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 import { router } from 'expo-router';
 import { Screen, StepHeader, SText, Notice } from '../../src/components/sonora/Primitives';
 import { Button } from '../../src/components/sonora/Button';
@@ -17,6 +17,8 @@ import { TTSService } from '../../src/services/speech/tts';
 import { colors } from '../../src/theme/colors';
 
 /** 04 Recovery phrase — private audio */
+import { SonoraAlert } from '../../src/components/sonora/Dialog';
+
 export default function CreateWalletScreen() {
   const { createWallet, isLoading } = useWallet();
   const [mnemonic, setMnemonic] = useState<string>('');
@@ -106,7 +108,7 @@ export default function CreateWalletScreen() {
         if (isMounted) {
           const msg = 'Could not load your recovery phrase securely. Please go back and try again.';
           setAnnouncement(msg);
-          Alert.alert('Recovery Phrase Error', msg);
+          SonoraAlert.alert('Recovery Phrase Error', msg);
         }
       }
     })();
@@ -167,7 +169,7 @@ export default function CreateWalletScreen() {
 
   const startReadout = () => {
     if (words.length !== 24) return;
-    Alert.alert(
+    SonoraAlert.alert(
       'Private audio readout',
       'Your 24 words will be spoken 4 at a time. Only continue if you are alone or wearing headphones.',
       [

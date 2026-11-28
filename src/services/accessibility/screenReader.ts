@@ -8,8 +8,9 @@ type Listener = (enabled: boolean) => void;
  * SONORA speaks with its own voice. When the user ALSO runs TalkBack, two voices
  * would talk over each other and the always-on microphone would hear TalkBack.
  * When a screen reader is active, SONORA:
- *   - routes every spoken message through the screen reader (one voice, the user's own
- *     configured TalkBack voice and speed), and
+ *   - still speaks with its ElevenLabs voice first (Android ducks it while TalkBack talks),
+ *     and falls back to speaking through the screen reader when ElevenLabs is unavailable,
+ *   - avoids announcing the same text twice, and
  *   - switches the microphone to push-to-talk (no continuous standby listening).
  */
 export class ScreenReaderService {

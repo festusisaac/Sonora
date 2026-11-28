@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Alert, Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 import { router } from 'expo-router';
 import { Screen, ScreenHeader, SText, BottomTabBar } from '../../src/components/sonora/Primitives';
 import { Icon } from '../../src/components/sonora/Icon';
@@ -17,6 +17,7 @@ import { LanguageService, AppLanguage } from '../../src/services/i18n/language';
 import { VoicePrefs, VoicePreferences, SpeakMoneyMode } from '../../src/services/preferences/voicePreferences';
 import { say } from '../../src/services/i18n/phrases';
 import { colors } from '../../src/theme/colors';
+import { SonoraAlert } from '../../src/components/sonora/Dialog';
 
 /* ------------------------------ building blocks ------------------------------ */
 
@@ -141,6 +142,7 @@ const Toggle: React.FC<{ label: string; value: boolean; onChange: (v: boolean) =
 /* ---------------------------------- screen ---------------------------------- */
 
 /** 33 Settings */
+
 export default function SettingsScreen() {
   const { highContrast, setHighContrast } = useAppTheme();
   const { speechSpeed, setSpeechSpeed, clearConversation } = useAIStore();
@@ -208,7 +210,7 @@ export default function SettingsScreen() {
   };
 
   const clearTranscript = () =>
-    Alert.alert('Clear conversation', 'Delete your conversation history from this phone?', [
+    SonoraAlert.alert('Clear conversation', 'Delete your conversation history from this phone?', [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Clear',

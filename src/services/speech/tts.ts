@@ -29,9 +29,12 @@ interface PendingSpeech {
 /**
  * Spoken voice feedback service for SONORA
  *
- * Tier 0: Screen reader active -> speak through TalkBack/VoiceOver (single voice).
- * Tier 1: ElevenLabs Neural Audio via SONORA AI Gateway.
- * Tier 2: On-device speech (zero network dependency, instant fail-safe).
+ * Tier 1: ElevenLabs neural voice via the SONORA AI Gateway — always tried first,
+ *         with or without a screen reader, so SONORA always sounds like SONORA.
+ * Tier 2 (fallback when ElevenLabs is unavailable, fails or stalls):
+ *         - TalkBack / VoiceOver running -> spoken through the screen reader
+ *         - otherwise -> on-device speech
+ * Android ducks app audio while TalkBack talks, so the two never shout over each other.
  *
  * INVARIANTS:
  * - Blind users must NEVER be stranded in silence. If the ElevenLabs stream fails to
@@ -207,6 +210,8 @@ export class TTSService {
    */
   public static async speak(text: string, options: TTSOptions = {}): Promise<void> {
     const gen = ++this.speakGeneration;
+    // Remember what SONORA is saying (any tier) so status text is not announced twice
+    if (text && text.trim()) this.lastScreenReaderAnnouncement = { text, at: Date.now() };
 
     // Supersede any in-flight speech (only one voice at a time)
     const previous = this.pending;
@@ -252,16 +257,7 @@ export class TTSService {
     gen: number,
     finish: (reason: SpeechEndReason) => void
   ): Promise<void> {
-    // Tier 0: screen reader is active -> one voice only (the user's TalkBack voice)
-    if (ScreenReaderService.isEnabled()) {
-      this.lastScreenReaderAnnouncement = { text, at: Date.now() };
-      ScreenReaderService.announce(text);
-      setTimeout(() => {
-        if (gen === this.speakGeneration) finish('completed');
-      }, this.estimateDurationMs(text, 1.0));
-      return;
-    }
-
+    // Tier 1: ElevenLabs first
     try {
       const canUseGateway = await this.checkGatewayTTSAvailability();
       if (gen !== this.speakGeneration) return;
@@ -274,7 +270,16 @@ export class TTSService {
       if (gen !== this.speakGeneration) return;
     }
 
-    // Tier 2: device speech fallback
+    // Tier 2a: TalkBack / VoiceOver is the fallback when a screen reader is running
+    if (ScreenReaderService.isEnabled()) {
+      ScreenReaderService.announce(text);
+      setTimeout(() => {
+        if (gen === this.speakGeneration) finish('completed');
+      }, this.estimateDurationMs(text, 1.0));
+      return;
+    }
+
+    // Tier 2b: on-device speech fallback
     await this.speakWithDeviceTTS(text, options, speed, gen, finish);
   }
 

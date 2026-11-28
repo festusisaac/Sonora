@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Alert, StyleSheet, TextInput, View } from 'react-native';
+import { StyleSheet, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import { ScreenReaderAnnouncement } from '../../src/components/accessibility/ScreenReaderAnnouncement';
@@ -14,6 +14,7 @@ import { colors } from '../../src/theme/colors';
 
 import { Screen, ScreenHeader, SText, SectionLabel, Notice } from '../../src/components/sonora/Primitives';
 import { Button } from '../../src/components/sonora/Button';
+import { SonoraAlert } from '../../src/components/sonora/Dialog';
 
 export default function RestoreWalletScreen() {
   const { restoreWallet, isLoading } = useWallet();
@@ -65,7 +66,7 @@ export default function RestoreWalletScreen() {
       setPhraseInput('');
       await HapticsService.notificationSuccess();
       await TTSService.speak('Wallet restored successfully from recovery phrase.');
-      Alert.alert(
+      SonoraAlert.alert(
         'Wallet Restored',
         'Your Stellar Testnet wallet has been restored successfully.',
         [{ text: 'Go to Wallet', onPress: () => router.replace('/wallet') }]
@@ -76,8 +77,7 @@ export default function RestoreWalletScreen() {
         const warning =
           'Warning. A different wallet already exists on this device. Restoring will permanently replace it. Only continue if you have the recovery phrase for the current wallet written down.';
         setErrorStatus(warning);
-        await TTSService.speak(warning);
-        Alert.alert('Replace Existing Wallet?', warning, [
+        SonoraAlert.alert('Replace Existing Wallet?', warning, [
           { text: 'Keep Current Wallet', style: 'cancel' },
           {
             text: 'Replace Wallet',

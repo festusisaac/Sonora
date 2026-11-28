@@ -22,6 +22,7 @@ import { ScreenReaderService } from '../src/services/accessibility/screenReader'
 import { SonoraAIOrchestrator } from '../src/services/ai/SonoraAIOrchestrator';
 import { VoicePrefs } from '../src/services/preferences/voicePreferences';
 import { HapticsService } from '../src/services/device/haptics';
+import { DialogHost } from '../src/components/sonora/Dialog';
 import * as Network from 'expo-network';
 import { useAIStore } from '../src/store/aiStore';
 
@@ -118,6 +119,7 @@ export default function RootLayout() {
               options={{ title: 'Unlock SONORA', gestureEnabled: false, animation: 'fade' }}
             />
           </Stack>
+          <DialogHost />
         </ThemeProvider>
       </QueryProvider>
     </SafeAreaProvider>

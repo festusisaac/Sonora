@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Alert, StyleSheet, TextInput, View } from 'react-native';
+import { StyleSheet, TextInput, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import { ScreenReaderAnnouncement } from '../../src/components/accessibility/ScreenReaderAnnouncement';
@@ -18,6 +18,7 @@ import { colors } from '../../src/theme/colors';
 
 import { Screen, ScreenHeader, IconSquareButton, SText, SectionLabel, Notice } from '../../src/components/sonora/Primitives';
 import { Button } from '../../src/components/sonora/Button';
+import { SonoraAlert } from '../../src/components/sonora/Dialog';
 
 export default function SendScreen() {
   const { publicKey } = useWallet();
@@ -77,7 +78,7 @@ export default function SendScreen() {
 
   const handleReviewPayment = async () => {
     if (!publicKey) {
-      Alert.alert('No Wallet', 'Please create or unlock a wallet first.');
+      SonoraAlert.alert('No Wallet', 'Please create or unlock a wallet first.');
       return;
     }
 
