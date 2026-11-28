@@ -2,6 +2,8 @@ export interface GatewayChatMessage {
   role: 'user' | 'assistant' | 'tool';
   content: string;
   toolCallId?: string;
+  /** Tool name for role === 'tool' messages. */
+  name?: string;
 }
 
 export interface GatewayToolParameterProperty {

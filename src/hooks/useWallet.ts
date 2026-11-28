@@ -71,10 +71,18 @@ export function useWallet() {
    * Restores an existing wallet from a 24-word or 12-word recovery phrase.
    */
   const restoreWallet = useCallback(
-    async (mnemonic: string, passphrase = ''): Promise<WalletRestorationResult> => {
+    async (
+      mnemonic: string,
+      passphrase = '',
+      options: { replaceExisting?: boolean } = {}
+    ): Promise<WalletRestorationResult> => {
       setLoading(true);
       try {
-        const result = await WalletRestorationService.restoreFromMnemonic(mnemonic, passphrase);
+        const result = await WalletRestorationService.restoreFromMnemonic(
+          mnemonic,
+          passphrase,
+          options
+        );
         setPublicKey(result.publicKey);
         setBackedUp(true);
         setUnlocked(true);

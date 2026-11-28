@@ -12,6 +12,8 @@ export interface WalletStoreState {
   isLoading: boolean;
   lastUpdated: number | null;
   errorMessage: string | null;
+  /** True once secure storage has been read at least once this session. */
+  isHydrated: boolean;
 
   // Actions
   setPublicKey: (key: string | null) => void;
@@ -36,6 +38,7 @@ export const useWalletStore = create<WalletStoreState>((set) => ({
   isLoading: false,
   lastUpdated: null,
   errorMessage: null,
+  isHydrated: false,
 
   setPublicKey: (publicKey) =>
     set({
@@ -80,6 +83,7 @@ export const useWalletStore = create<WalletStoreState>((set) => ({
           isBackedUp,
           isUnlocked: true,
           isLoading: false,
+          isHydrated: true,
         });
       } else {
         set({
@@ -88,10 +92,11 @@ export const useWalletStore = create<WalletStoreState>((set) => ({
           isBackedUp: false,
           isUnlocked: false,
           isLoading: false,
+          isHydrated: true,
         });
       }
     } catch {
-      set({ isLoading: false });
+      set({ isLoading: false, isHydrated: true });
     }
   },
 

@@ -1,7 +1,44 @@
+import Constants from 'expo-constants';
+import { NativeModules } from 'react-native';
+
 /**
  * Safe Environment Configuration
- * Only public Testnet parameters are exposed to the client bundle.
+ * Only public Testnet parameters and gateway endpoints are exposed to the client bundle.
  */
+
+function extractHost(uri?: string | null): string | null {
+  if (!uri || typeof uri !== 'string') return null;
+  const cleaned = uri.replace(/^https?:\/\//, '').split('/')[0];
+  const host = cleaned.split(':')[0]?.trim();
+  if (!host || host === 'localhost' || host === '127.0.0.1') return null;
+  return host;
+}
+
+function resolveDefaultGatewayUrl(): string {
+  const publicUrl = process.env.EXPO_PUBLIC_AI_GATEWAY_URL?.trim();
+  if (publicUrl) {
+    return publicUrl.replace(/\/+$/, '');
+  }
+
+  try {
+    const candidates = [
+      Constants.expoConfig?.hostUri,
+      Constants.expoGoConfig?.debuggerHost,
+      (NativeModules as { SourceCode?: { getConstants?: () => { scriptURL?: string }; scriptURL?: string } })?.SourceCode?.getConstants?.()?.scriptURL,
+      (NativeModules as { SourceCode?: { scriptURL?: string } })?.SourceCode?.scriptURL,
+    ];
+    for (const candidate of candidates) {
+      const host = extractHost(candidate);
+      if (host) {
+        return `http://${host}:3001`;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return 'http://192.168.1.101:3001';
+}
 
 export interface AppConfig {
   stellarNetwork: 'TESTNET';
@@ -9,6 +46,8 @@ export interface AppConfig {
   networkPassphrase: string;
   usdcIssuer: string;
   isTestnet: boolean;
+  aiGatewayUrl: string;
+  aiGatewayToken: string;
 }
 
 export const ENV: AppConfig = {
@@ -22,4 +61,8 @@ export const ENV: AppConfig = {
     process.env.EXPO_PUBLIC_USDC_TESTNET_ISSUER ||
     'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
   isTestnet: true,
+  aiGatewayUrl: resolveDefaultGatewayUrl(),
+  aiGatewayToken:
+    process.env.EXPO_PUBLIC_AI_GATEWAY_TOKEN ||
+    'sonora_dev_secret_auth_token_replace_in_prod',
 };

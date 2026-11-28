@@ -149,14 +149,29 @@ Zustand stores strictly hold public information (public address, status, balance
 
 ---
 
-## 7. Current Limitations & Next Milestones
+## 7. Safety & Accessibility Guarantees
 
-- **Phase 1 & 1.1 (Completed):** Complete infrastructure, type-safe architecture, Stellar SDK v17 upgrade, peer dependency resolution, native speech recognition adapter, accessible UI components, voice command parsing, and 100% passing test suite.
-- **Phase 2:** Testnet key generation (BIP-39 mnemonic + Ed25519 derivation), encrypted Keystore persistence, and voice-assisted payment confirmation.
-- **Phase 3:** Interactive payment flow with spoken verification, Horizon transaction submission, and contacts directory.
+- **No silent wallet overwrite:** creating or restoring a wallet never replaces an existing one unless the user explicitly confirms and authenticates.
+- **Recovery phrase protection:** the phrase is never passed through navigation; viewing or hearing a stored phrase requires fingerprint or device PIN; copied phrases are wiped from the clipboard after 60 seconds.
+- **Strict voice authorization:** only deliberate phrases ("confirm payment", "confirm") open payment authorization. "Yes", "OK", numbers and option words never do. Signing always requires fingerprint or device PIN; devices without a screen lock cannot sign.
+- **Spoken checksum & first-time warning:** every payment review spells the last 6 characters of the address and warns when the recipient has never been paid before.
+- **TalkBack mode:** when a screen reader is running, SONORA speaks through TalkBack (one voice) and the microphone becomes push-to-talk.
+- **Never silent:** if ElevenLabs audio fails to load, device speech takes over immediately. The microphone pauses whenever SONORA speaks, from any screen.
+- **Stop & cancel always work**, even while SONORA is still thinking.
+- **High-contrast mode** (persisted) removes low-contrast greys and strengthens outlines.
 
----
+## 8. Stellar Features
 
-## 8. License
+- Native XLM and Testnet USDC payments with exact stroop math and reserve-aware validation
+- **USDC trustline setup** (voice: "enable USDC") with biometric-authorized signing
+- **Audio-guided QR scanner** for SEP-0007 `web+stellar:pay` requests and plain addresses
+- **Federation addresses** (SEP-0002, `name*domain.com`) for easy dictation
+- **Cash-out to a bank account** (SEP-0010 sign-in + SEP-0024 withdrawal with Stellar's test anchor), with spoken step-by-step guidance
+- **Contacts without dictating addresses:** "save sender as Amina" after a payment arrives, QR scanning, federation addresses
+- **Shareable plain-text receipts** ("share receipt") with a public explorer link
+- **Nigerian Pidgin** spoken mode ("talk pidgin"), with Nigerian English speech recognition
+- SEP-0005 key derivation, Friendbot onboarding, live incoming-payment voice alerts
+
+## 9. License
 
 MIT

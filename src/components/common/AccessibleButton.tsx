@@ -1,24 +1,15 @@
 import React from 'react';
-import {
-  TouchableOpacity,
-  Text,
-  StyleSheet,
-  ActivityIndicator,
-  ViewStyle,
-  TextStyle,
-  StyleProp,
-  AccessibilityState,
-} from 'react-native';
-import { colors } from '../../theme/colors';
-import { spacing } from '../../theme/spacing';
-import { typography } from '../../theme/typography';
-import { HapticsService } from '../../services/device/haptics';
+import { StyleProp, TextStyle, ViewStyle } from 'react-native';
+import { Button } from '../sonora/Button';
+import { IconName } from '../sonora/Icon';
 
 export interface AccessibleButtonProps {
   label: string;
   onPress: () => void;
   accessibilityHint?: string;
-  variant?: 'primary' | 'secondary' | 'danger';
+  variant?: 'primary' | 'secondary' | 'danger' | 'dark';
+  size?: 'large' | 'default' | 'compact';
+  icon?: IconName;
   disabled?: boolean;
   loading?: boolean;
   style?: StyleProp<ViewStyle>;
@@ -27,111 +18,9 @@ export interface AccessibleButtonProps {
 
 /**
  * AccessibleButton
- * Complies with TalkBack accessibility requirements:
- * - Minimum touch target 48x48dp (spacing.touchTargetMin)
- * - accessibilityRole="button"
- * - Spoken accessibilityLabel and accessibilityHint
- * - Haptic tactile feedback on touch
+ * Thin wrapper around the SONORA design-system Button:
+ * - Minimum touch target 56dp (48dp compact)
+ * - accessibilityRole="button", spoken label and hint
+ * - Haptic feedback on touch
  */
-export const AccessibleButton: React.FC<AccessibleButtonProps> = ({
-  label,
-  onPress,
-  accessibilityHint,
-  variant = 'primary',
-  disabled = false,
-  loading = false,
-  style,
-  textStyle,
-}) => {
-  const handlePress = () => {
-    if (disabled || loading) return;
-    void HapticsService.impactMedium();
-    onPress();
-  };
-
-  const accessibilityState: AccessibilityState = {
-    disabled: !!disabled || !!loading,
-    busy: !!loading,
-  };
-
-  const getBackgroundColor = () => {
-    if (disabled) return colors.border;
-    switch (variant) {
-      case 'secondary':
-        return colors.white;
-      case 'danger':
-        return colors.danger;
-      case 'primary':
-      default:
-        return colors.yellow;
-    }
-  };
-
-  const getTextColor = () => {
-    if (disabled) return colors.secondary;
-    switch (variant) {
-      case 'secondary':
-        return colors.black;
-      case 'danger':
-        return colors.white;
-      case 'primary':
-      default:
-        return colors.black;
-    }
-  };
-
-  return (
-    <TouchableOpacity
-      accessible={true}
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityHint={accessibilityHint}
-      accessibilityState={accessibilityState}
-      activeOpacity={0.8}
-      onPress={handlePress}
-      disabled={disabled || loading}
-      style={[
-        styles.button,
-        { backgroundColor: getBackgroundColor() },
-        variant === 'secondary' && styles.secondaryBorder,
-        style,
-      ]}
-    >
-      {loading ? (
-        <ActivityIndicator
-          color={getTextColor()}
-          accessibilityLabel="Loading"
-        />
-      ) : (
-        <Text
-          style={[styles.text, { color: getTextColor() }, textStyle]}
-          maxFontSizeMultiplier={2.0}
-        >
-          {label}
-        </Text>
-      )}
-    </TouchableOpacity>
-  );
-};
-
-const styles = StyleSheet.create({
-  button: {
-    minHeight: spacing.touchTargetComfortable,
-    minWidth: spacing.touchTargetMin,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
-    borderRadius: 12,
-    justifyContent: 'center',
-    alignItems: 'center',
-    flexDirection: 'row',
-  },
-  secondaryBorder: {
-    borderWidth: 1.5,
-    borderColor: colors.surfaceBorder,
-  },
-  text: {
-    fontSize: typography.fontSizes.md,
-    fontWeight: typography.fontWeights.bold,
-    textAlign: 'center',
-  },
-});
+export const AccessibleButton: React.FC<AccessibleButtonProps> = (props) => <Button {...props} />;

@@ -12,3 +12,14 @@ export const spacing = {
   touchTargetMin: 48, // Recommended minimum accessible touch target
   touchTargetComfortable: 56,
 };
+
+/** Corner radii from the SONORA design system (14 / 16 / 18 / 24). */
+export const radii = {
+  sm: 12,
+  md: 14,
+  control: 16,
+  lg: 18,
+  card: 20,
+  xl: 24,
+  pill: 999,
+};

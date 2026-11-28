@@ -1,431 +1,222 @@
 import React, { useEffect, useState } from 'react';
-import {
-  View,
-  StyleSheet,
-  TouchableOpacity,
-  Animated,
-  Easing,
-  AccessibilityInfo,
-  ActivityIndicator,
-} from 'react-native';
+import { AccessibilityInfo, Animated, Easing, StyleSheet, View } from 'react-native';
 import { colors } from '../../theme/colors';
-import { SonoraText } from '../ui/SonoraText';
-import { HapticsService } from '../../services/device/haptics';
+import { Icon } from '../sonora/Icon';
+
+export type OrbState = 'idle' | 'listening' | 'thinking' | 'speaking' | 'offline' | 'paused' | 'unavailable';
 
 export interface VoiceOrbProps {
-  state: 'idle' | 'listening' | 'thinking' | 'speaking';
-  onPress: () => void;
-  disabled?: boolean;
+  state: OrbState;
+  /** Optional; the microphone button is the primary control in the design. */
+  onPress?: () => void;
+  size?: number;
 }
 
-/**
- * VoiceOrb
- *
- * Immersive, large conversational audio wave centerpiece.
- * Features 3 concentric fluid pulsing ripples and animated equalizer bars.
- * High-contrast, WCAG AAA compliant, fully animated with native driver.
- */
-export const VoiceOrb: React.FC<VoiceOrbProps> = ({
-  state,
-  onPress,
-  disabled = false,
-}) => {
-  const [reduceMotion, setReduceMotion] = useState(false);
+const LISTEN_BARS = [44, 64, 36, 56, 30];
+const SPEAK_BARS = [28, 52, 70, 44, 60, 34, 22];
+const IDLE_BARS = [12, 20, 28, 20, 12];
 
-  // Ripple animations
-  const [pulse1] = useState(() => new Animated.Value(0));
-  const [pulse2] = useState(() => new Animated.Value(0));
-  const [pulse3] = useState(() => new Animated.Value(0));
-
-  // Equalizer wave bars
-  const [bar1] = useState(() => new Animated.Value(0.4));
-  const [bar2] = useState(() => new Animated.Value(0.8));
-  const [bar3] = useState(() => new Animated.Value(1.0));
-  const [bar4] = useState(() => new Animated.Value(0.7));
-  const [bar5] = useState(() => new Animated.Value(0.5));
-
-  // Breathing animation for idle state
-  const [idleBreath] = useState(() => new Animated.Value(1.0));
-
+function useReduceMotion(): boolean {
+  const [reduce, setReduce] = useState(false);
   useEffect(() => {
-    let isMounted = true;
-    AccessibilityInfo.isReduceMotionEnabled().then((enabled) => {
-      if (isMounted) setReduceMotion(enabled);
-    });
-
-    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', (enabled) => {
-      if (isMounted) setReduceMotion(enabled);
-    });
-
-    return () => {
-      isMounted = false;
-      sub?.remove();
-    };
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then(setReduce)
+      .catch(() => {});
+    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduce);
+    return () => sub.remove();
   }, []);
+  return reduce;
+}
 
-  // Idle subtle breathing loop
+function useLoop(active: boolean, duration: number, delay = 0): Animated.Value {
+  const [value] = useState(() => new Animated.Value(0));
   useEffect(() => {
-    if (state !== 'idle' || reduceMotion) {
-      idleBreath.setValue(1.0);
+    if (!active) {
+      value.stopAnimation();
+      value.setValue(0);
       return;
     }
-
-    const breathLoop = Animated.loop(
+    const loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(idleBreath, {
-          toValue: 1.04,
-          duration: 1800,
+        Animated.delay(delay),
+        Animated.timing(value, {
+          toValue: 1,
+          duration,
           easing: Easing.inOut(Easing.ease),
           useNativeDriver: true,
         }),
-        Animated.timing(idleBreath, {
-          toValue: 1.0,
-          duration: 1800,
-          easing: Easing.inOut(Easing.ease),
+        Animated.timing(value, {
+          toValue: 0,
+          duration: 0,
           useNativeDriver: true,
         }),
       ])
     );
+    loop.start();
+    return () => loop.stop();
+  }, [active, duration, delay, value]);
+  return value;
+}
 
-    breathLoop.start();
-    return () => breathLoop.stop();
-  }, [state, reduceMotion, idleBreath]);
+const Bar: React.FC<{ height: number; color: string; width?: number; animate: boolean; delay: number; speed: number }> = ({
+  height,
+  color,
+  width = 6,
+  animate,
+  delay,
+  speed,
+}) => {
+  const t = useLoop(animate, speed, delay);
+  const scaleY = animate
+    ? t.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0.35, 1, 0.35] })
+    : 1;
+  return (
+    <Animated.View
+      style={{ width, height, borderRadius: width / 2, backgroundColor: color, transform: [{ scaleY }] }}
+    />
+  );
+};
 
-  // Active audio ripple and wave loop
-  useEffect(() => {
-    const isActive = state === 'listening' || state === 'speaking';
-    if (!isActive || reduceMotion) {
-      pulse1.setValue(0);
-      pulse2.setValue(0);
-      pulse3.setValue(0);
-      bar1.setValue(0.4);
-      bar2.setValue(0.8);
-      bar3.setValue(1.0);
-      bar4.setValue(0.7);
-      bar5.setValue(0.5);
-      return;
-    }
+/**
+ * Voice orb — the assistant's state, drawn from the SONORA voice-state system:
+ * - idle: black orb, low static bars, slow breathe
+ * - listening: yellow orb, black bars, black ripples
+ * - thinking: black orb, three yellow dots, spinning ring
+ * - speaking: black orb, live yellow equalizer, quiet rings
+ * - offline: white orb, dashed outline, wifi-off
+ * Shape + state label (rendered by the screen) always carry the meaning; Reduce
+ * Motion keeps the shapes and drops the movement.
+ */
+export const VoiceOrb: React.FC<VoiceOrbProps> = ({ state, size = 200 }) => {
+  const reduce = useReduceMotion();
+  const move = !reduce;
+  const orb = Math.round(size * 0.74);
 
-    const createRipple = (anim: Animated.Value, delay: number) => {
-      return Animated.loop(
-        Animated.sequence([
-          Animated.delay(delay),
-          Animated.timing(anim, {
-            toValue: 1,
-            duration: 1800,
-            easing: Easing.out(Easing.cubic),
-            useNativeDriver: true,
-          }),
-          Animated.timing(anim, {
-            toValue: 0,
-            duration: 0,
-            useNativeDriver: true,
-          }),
-        ])
-      );
-    };
+  const ripple1 = useLoop(move && state === 'listening', 1800);
+  const ripple2 = useLoop(move && state === 'listening', 1800, 900);
+  const spin = useLoop(move && state === 'thinking', 1600);
+  const breathe = useLoop(move && state === 'idle', 4000);
 
-    const createBar = (anim: Animated.Value, min: number, max: number, dur: number) => {
-      return Animated.loop(
-        Animated.sequence([
-          Animated.timing(anim, {
-            toValue: max,
-            duration: dur,
-            easing: Easing.inOut(Easing.quad),
-            useNativeDriver: true,
-          }),
-          Animated.timing(anim, {
-            toValue: min,
-            duration: dur,
-            easing: Easing.inOut(Easing.quad),
-            useNativeDriver: true,
-          }),
-        ])
-      );
-    };
+  const rippleStyle = (v: Animated.Value) => ({
+    opacity: v.interpolate({ inputRange: [0, 1], outputRange: [0.7, 0] }),
+    transform: [{ scale: v.interpolate({ inputRange: [0, 1], outputRange: [0.8, 1.35] }) }],
+  });
 
-    const r1 = createRipple(pulse1, 0);
-    const r2 = createRipple(pulse2, 500);
-    const r3 = createRipple(pulse3, 1000);
-
-    const b1 = createBar(bar1, 0.3, 1.3, 340);
-    const b2 = createBar(bar2, 0.2, 1.5, 420);
-    const b3 = createBar(bar3, 0.4, 1.8, 300);
-    const b4 = createBar(bar4, 0.2, 1.4, 460);
-    const b5 = createBar(bar5, 0.3, 1.2, 380);
-
-    r1.start();
-    r2.start();
-    r3.start();
-    b1.start();
-    b2.start();
-    b3.start();
-    b4.start();
-    b5.start();
-
-    return () => {
-      r1.stop();
-      r2.stop();
-      r3.stop();
-      b1.stop();
-      b2.stop();
-      b3.stop();
-      b4.stop();
-      b5.stop();
-    };
-  }, [state, reduceMotion, pulse1, pulse2, pulse3, bar1, bar2, bar3, bar4, bar5]);
-
-  const handlePress = async () => {
-    if (disabled) return;
-    await HapticsService.impactHeavy();
-    onPress();
-  };
-
-  const getAccessibilityLabel = () => {
-    switch (state) {
-      case 'listening':
-        return 'Microphone is active. Listening for your voice. Tap to finish speaking.';
-      case 'thinking':
-        return 'SONORA is processing your request. Please wait.';
-      case 'speaking':
-        return 'SONORA is speaking. Double tap to interrupt.';
-      case 'idle':
-      default:
-        return 'Double tap to activate microphone and speak to SONORA.';
-    }
-  };
-
-  // Ripple scales (1.0 -> 1.7) and opacities (0.5 -> 0)
-  const scale1 = pulse1.interpolate({ inputRange: [0, 1], outputRange: [1, 1.7] });
-  const opacity1 = pulse1.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0.5, 0.3, 0] });
-
-  const scale2 = pulse2.interpolate({ inputRange: [0, 1], outputRange: [1, 1.7] });
-  const opacity2 = pulse2.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0.5, 0.3, 0] });
-
-  const scale3 = pulse3.interpolate({ inputRange: [0, 1], outputRange: [1, 1.7] });
-  const opacity3 = pulse3.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0.5, 0.3, 0] });
-
-  const isListening = state === 'listening';
-  const isSpeaking = state === 'speaking';
-  const isThinking = state === 'thinking';
+  const label = {
+    idle: 'Ready',
+    listening: 'Listening',
+    thinking: 'Thinking',
+    speaking: 'Speaking',
+    offline: 'Offline',
+    paused: 'Paused, microphone off',
+    unavailable: 'Unable to use the microphone',
+  }[state];
 
   return (
-    <View style={styles.container}>
-      <View style={styles.orbAnchor}>
-        {/* Animated Ripple Waves */}
-        {(isListening || isSpeaking) && !reduceMotion ? (
-          <>
-            <Animated.View
-              accessible={false}
-              importantForAccessibility="no"
-              style={[
-                styles.ripple,
-                { transform: [{ scale: scale1 }], opacity: opacity1 },
-              ]}
-            />
-            <Animated.View
-              accessible={false}
-              importantForAccessibility="no"
-              style={[
-                styles.ripple,
-                { transform: [{ scale: scale2 }], opacity: opacity2 },
-              ]}
-            />
-            <Animated.View
-              accessible={false}
-              importantForAccessibility="no"
-              style={[
-                styles.ripple,
-                { transform: [{ scale: scale3 }], opacity: opacity3 },
-              ]}
-            />
-          </>
-        ) : null}
+    <View
+      accessible={true}
+      accessibilityRole="image"
+      accessibilityLabel={`SONORA is ${label.toLowerCase()}`}
+      style={[styles.frame, { width: size, height: size }]}
+    >
+      {state === 'listening' ? (
+        <>
+          <Animated.View style={[styles.ring, styles.rippleRing, { inset: 10 }, rippleStyle(ripple1)]} />
+          <Animated.View style={[styles.ring, styles.rippleRing, { inset: 10 }, rippleStyle(ripple2)]} />
+          <View style={[styles.orb, { width: orb, height: orb, borderRadius: orb / 2 }, styles.orbListening]}>
+            {LISTEN_BARS.map((h, i) => (
+              <Bar key={i} height={h} color={colors.black} animate={move} delay={i * 150} speed={900} />
+            ))}
+          </View>
+        </>
+      ) : null}
 
-        {/* Center Orb Touch Control */}
-        <Animated.View style={{ transform: [{ scale: state === 'idle' ? idleBreath : 1.0 }] }}>
-          <TouchableOpacity
-            accessible={true}
-            accessibilityRole="button"
-            accessibilityLabel={getAccessibilityLabel()}
-            accessibilityState={{ selected: isListening, busy: isThinking }}
-            activeOpacity={0.88}
-            onPress={handlePress}
-            disabled={disabled}
+      {state === 'speaking' ? (
+        <>
+          <View style={[styles.ring, styles.quietRing, { inset: 0 }]} />
+          <View style={[styles.ring, styles.quietRing, { inset: 18 }]} />
+          <View style={[styles.orb, styles.orbDark, { width: orb, height: orb, borderRadius: orb / 2 }]}>
+            {SPEAK_BARS.map((h, i) => (
+              <Bar key={i} height={h} color={colors.yellow} animate={move} delay={i * 100} speed={700} />
+            ))}
+          </View>
+        </>
+      ) : null}
+
+      {state === 'thinking' ? (
+        <>
+          <Animated.View
+            style={[
+              styles.ring,
+              styles.spinRing,
+              { inset: 14 },
+              { transform: [{ rotate: spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] }) }] },
+            ]}
+          />
+          <View style={[styles.orb, styles.orbDark, { width: orb, height: orb, borderRadius: orb / 2, gap: 10 }]}>
+            <View style={styles.dot} />
+            <View style={[styles.dot, { opacity: 0.6 }]} />
+            <View style={[styles.dot, { opacity: 0.3 }]} />
+          </View>
+        </>
+      ) : null}
+
+      {state === 'idle' ? (
+        <>
+          <View style={[styles.ring, styles.quietRing, { inset: 18 }]} />
+          <Animated.View
             style={[
               styles.orb,
-              isListening && styles.orbListening,
-              isThinking && styles.orbThinking,
-              isSpeaking && styles.orbSpeaking,
+              styles.orbDark,
+              { width: orb, height: orb, borderRadius: orb / 2 },
+              { transform: [{ scale: breathe.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 1.04, 1] }) }] },
             ]}
           >
-            {isThinking ? (
-              <ActivityIndicator size="large" color={colors.white} />
-            ) : isListening || isSpeaking ? (
-              /* Live Waveform Equalizer Bars */
-              <View
-                accessible={false}
-                importantForAccessibility="no"
-                style={styles.waveGroup}
-              >
-                <Animated.View style={[styles.bar, { transform: [{ scaleY: bar1 }] }]} />
-                <Animated.View style={[styles.bar, { transform: [{ scaleY: bar2 }] }]} />
-                <Animated.View style={[styles.bar, styles.centerBar, { transform: [{ scaleY: bar3 }] }]} />
-                <Animated.View style={[styles.bar, { transform: [{ scaleY: bar4 }] }]} />
-                <Animated.View style={[styles.bar, { transform: [{ scaleY: bar5 }] }]} />
-              </View>
-            ) : (
-              /* Microphone Icon in Idle State */
-              <View
-                accessible={false}
-                importantForAccessibility="no"
-                style={styles.micGlyph}
-              >
-                <View style={styles.micHead} />
-                <View style={styles.micUStand} />
-                <View style={styles.micStem} />
-                <View style={styles.micFoot} />
-              </View>
-            )}
-          </TouchableOpacity>
-        </Animated.View>
-      </View>
+            {IDLE_BARS.map((h, i) => (
+              <Bar key={i} height={h} color={colors.yellow} animate={false} delay={0} speed={0} />
+            ))}
+          </Animated.View>
+        </>
+      ) : null}
 
-      {/* Spoken Action Callout */}
-      <View style={styles.captionContainer}>
-        <SonoraText variant="title" style={styles.statusTitle}>
-          {isListening
-            ? 'Listening…'
-            : isThinking
-            ? 'Thinking…'
-            : isSpeaking
-            ? 'Speaking…'
-            : 'Tap to speak'}
-        </SonoraText>
-        <SonoraText variant="body" style={styles.statusSubtitle}>
-          {isListening
-            ? 'Speak your request clearly'
-            : isThinking
-            ? 'Processing with Stellar intelligence'
-            : isSpeaking
-            ? 'Tap the orb to interrupt'
-            : '“Check balance” or “Send 10 XLM to David”'}
-        </SonoraText>
-      </View>
+      {state === 'paused' || state === 'unavailable' ? (
+        <View
+          style={[
+            styles.orb,
+            state === 'paused' ? styles.orbPaused : styles.orbUnavailable,
+            { width: orb, height: orb, borderRadius: orb / 2 },
+          ]}
+        >
+          {state === 'paused' ? (
+            [6, 6, 6, 6, 6].map((h, i) => (
+              <Bar key={i} height={h} color={colors.secondary} animate={false} delay={0} speed={0} />
+            ))
+          ) : (
+            <Icon name="mic" size={48} color={colors.danger} />
+          )}
+        </View>
+      ) : null}
+
+      {state === 'offline' ? (
+        <View style={[styles.orb, styles.orbOffline, { width: orb, height: orb, borderRadius: orb / 2 }]}>
+          <Icon name="wifiOff" size={48} />
+        </View>
+      ) : null}
     </View>
   );
 };
 
 const styles = StyleSheet.create({
-  container: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 24,
-  },
-  orbAnchor: {
-    width: 200,
-    height: 200,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ripple: {
-    position: 'absolute',
-    width: 180,
-    height: 180,
-    borderRadius: 90,
-    backgroundColor: colors.yellow,
-    borderWidth: 2,
-    borderColor: colors.black,
-  },
-  orb: {
-    width: 170,
-    height: 170,
-    borderRadius: 85,
-    backgroundColor: colors.yellow,
-    justifyContent: 'center',
-    alignItems: 'center',
-    borderWidth: 4,
-    borderColor: colors.black,
-    elevation: 8,
-    shadowColor: colors.black,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.2,
-    shadowRadius: 8,
-  },
-  orbListening: {
-    backgroundColor: colors.black,
-    borderColor: colors.yellow,
-    transform: [{ scale: 1.05 }],
-  },
-  orbThinking: {
-    backgroundColor: colors.black,
-    borderColor: colors.border,
-  },
-  orbSpeaking: {
-    backgroundColor: colors.black,
-    borderColor: colors.yellow,
-  },
-  waveGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    height: 60,
-  },
-  bar: {
-    width: 6,
-    height: 40,
-    backgroundColor: colors.yellow,
-    borderRadius: 3,
-  },
-  centerBar: {
-    height: 50,
-  },
-  micGlyph: {
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  micHead: {
-    width: 26,
-    height: 40,
-    borderRadius: 13,
-    backgroundColor: colors.black,
-  },
-  micUStand: {
-    width: 40,
-    height: 20,
-    borderBottomLeftRadius: 20,
-    borderBottomRightRadius: 20,
-    borderWidth: 4,
-    borderTopWidth: 0,
-    borderColor: colors.black,
-    marginTop: -8,
-  },
-  micStem: {
-    width: 4,
-    height: 12,
-    backgroundColor: colors.black,
-  },
-  micFoot: {
-    width: 28,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: colors.black,
-  },
-  captionContainer: {
-    alignItems: 'center',
-    marginTop: 24,
-    gap: 4,
-    paddingHorizontal: 20,
-  },
-  statusTitle: {
-    fontSize: 22,
-    fontWeight: '800',
-    color: colors.black,
-  },
-  statusSubtitle: {
-    color: colors.secondary,
-    textAlign: 'center',
-    fontSize: 15,
-  },
+  frame: { alignItems: 'center', justifyContent: 'center' },
+  ring: { position: 'absolute', borderRadius: 999 },
+  rippleRing: { borderWidth: 2, borderColor: colors.black },
+  quietRing: { borderWidth: 1.5, borderColor: colors.border },
+  spinRing: { borderWidth: 3, borderColor: colors.border, borderTopColor: colors.black },
+  orb: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
+  orbListening: { backgroundColor: colors.yellow, borderWidth: 3, borderColor: colors.black },
+  orbDark: { backgroundColor: colors.black },
+  orbPaused: { backgroundColor: colors.milky, borderWidth: 2, borderColor: colors.secondary },
+  orbUnavailable: { backgroundColor: colors.dangerBackground, borderWidth: 3, borderColor: colors.danger },
+  orbOffline: { backgroundColor: colors.white, borderWidth: 3, borderColor: colors.black, borderStyle: 'dashed' },
+  dot: { width: 12, height: 12, borderRadius: 6, backgroundColor: colors.yellow },
 });

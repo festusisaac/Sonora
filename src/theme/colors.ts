@@ -9,7 +9,7 @@ export const colors = {
   black: '#171717', // Primary text and dark surfaces
   yellow: '#F5C842', // Primary accent and important actions
   white: '#FFFFFF', // Cards and elevated surfaces
-  secondary: '#77736A', // Supporting text
+  secondary: '#6B675E', // Supporting text (5.0:1 on milky)
   border: '#E5E0D5', // Dividers and borders
 
   // Semantic Mappings for Accessibility
@@ -29,22 +29,28 @@ export const colors = {
 
   // Text
   textPrimary: '#171717', // High contrast black on milky (> 14:1 contrast)
-  textSecondary: '#77736A', // Supporting text on milky (> 4.5:1 contrast)
-  textMuted: '#948F85',
+  textSecondary: '#6B675E', // Supporting text on milky (5.0:1)
+  textBody: '#3A3832', // Long-form body copy (10:1 on milky)
+  textOnDarkMuted: '#CFCAC0', // Quiet text on black surfaces
+  disabled: '#A8A398', // Dashed borders of disabled controls
+  darkRaised: '#2A2A2A', // Raised tiles on black surfaces
+  darkTrack: '#3A3A3A', // Inactive progress on black surfaces
+  textMuted: '#6B675E',
   textOnDark: '#F5F1E6',
 
   // Semantic Feedback (always paired with accessible text & icons)
   success: '#15803D', // Dark green on light surface
   successBackground: '#DCFCE7',
-  successText: '#14532D',
+  successText: '#11632F',
 
   warning: '#B45309', // Dark amber on light surface
   warningBackground: '#FEF3C7',
-  warningText: '#78350F',
+  warningText: '#8A3F06',
+  warningTextStrong: '#5C2A04',
 
   danger: '#B91C1C', // Dark red on light surface
   dangerBackground: '#FEE2E2',
-  dangerText: '#7F1D1D',
+  dangerText: '#7F1414',
 
   // Focus & Accessibility indicators
   focusRing: '#171717', // High-visibility dark outline for TalkBack / keyboard
@@ -56,7 +62,7 @@ export const colors = {
   brandBlack: '#171717',
   brandYellow: '#F5C842',
   brandWhite: '#FFFFFF',
-  brandSecondaryText: '#77736A',
+  brandSecondaryText: '#6B675E',
   brandBorder: '#E5E0D5',
   accent: '#F5C842',
   accentText: '#171717',

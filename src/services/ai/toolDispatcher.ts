@@ -9,7 +9,7 @@ import { StellarTransactionHistoryService } from '../stellar/stellarTransactionH
 import { validateStellarAddress } from '../stellar/validation';
 import { ContactService } from '../contacts/contactService';
 import { DeviceAuthenticationService } from '../security/deviceAuthenticationService';
-import { LocalPreferencesService } from '../storage/localStorage';
+import { LocalPreferencesService, PREFERENCE_KEYS } from '../storage/localStorage';
 import { getHorizonServer } from '../stellar/client';
 import { AssetIdentifier, MemoDetails } from '../../types/transaction.types';
 import { stroopsToDecimal } from '../../utils/stroop';
@@ -17,6 +17,20 @@ import { useTransactionStore } from '../../store/transactionStore';
 import { useWalletStore } from '../../store/walletStore';
 import { WalletCreationService } from '../wallet/walletCreationService';
 import { StellarTestnetFundingService } from '../stellar/stellarTestnetFundingService';
+import { StellarFederationService } from '../stellar/stellarFederationService';
+import { WalletKeyStorage } from '../security/walletKeyStorage';
+import { MnemonicHandoff } from '../security/mnemonicHandoff';
+import { TTSService } from '../speech/tts';
+import { ENV } from '../../config/env';
+import { ReceiptService } from '../receipts/receiptService';
+import { LanguageService } from '../i18n/language';
+
+const usdcAsset = (): AssetIdentifier => ({
+  code: 'USDC',
+  isNative: false,
+  issuer: ENV.usdcIssuer,
+});
+
 
 /**
  * Forbidden Tools Blocklist
@@ -91,7 +105,15 @@ export class ToolDispatcher {
 
     switch (toolCall.name) {
       case 'createWallet': {
+        // Never overwrite an existing wallet, regardless of what the AI requests
+        if (activePublicKey || (await WalletKeyStorage.hasWallet())) {
+          throw new Error(
+            'WALLET_EXISTS: A wallet already exists on this device. Creating a new one would replace it, so SONORA refused.'
+          );
+        }
         const creation = await WalletCreationService.createWallet();
+        // Hand the phrase to the recovery screen in memory only (never via route params or tool results)
+        MnemonicHandoff.set(creation.mnemonic);
         let funded = false;
         try {
           const fundRes = await StellarTestnetFundingService.fundAccount(creation.publicKey);
@@ -171,7 +193,7 @@ export class ToolDispatcher {
       case 'addContact': {
         const name = String(params.name || '');
         const address = String(params.address || '');
-        const contact = await ContactService.addContact(name, address);
+        const contact = await ContactService.addContactFromInput(name, address);
         return { success: true, contact };
       }
 
@@ -191,8 +213,19 @@ export class ToolDispatcher {
         // Resolve recipient: either a direct G-address or a contact nickname
         let destinationAddress = rawRecipient;
         let resolvedContactName: string | undefined = undefined;
+        let federationMemo: string | undefined;
 
-        if (!rawRecipient.startsWith('G') || rawRecipient.length !== 56) {
+        if (
+          StellarFederationService.isFederationAddress(rawRecipient) ||
+          StellarFederationService.isFederationAddress(
+            StellarFederationService.normalizeSpoken(rawRecipient)
+          )
+        ) {
+          const fed = await StellarFederationService.resolve(rawRecipient);
+          destinationAddress = fed.address;
+          resolvedContactName = fed.federationAddress;
+          if (fed.memo && fed.memoType === 'text') federationMemo = fed.memo;
+        } else if (!rawRecipient.startsWith('G') || rawRecipient.length !== 56) {
           const matching = await ContactService.findContacts(rawRecipient);
           if (matching.length === 0) {
             throw new Error(`Recipient "${rawRecipient}" is neither a valid Stellar G-address nor a saved contact.`);
@@ -229,15 +262,12 @@ export class ToolDispatcher {
         }
 
         const assetIdent: AssetIdentifier =
-          assetCode === 'USDC'
-            ? {
-                code: 'USDC',
-                isNative: false,
-                issuer: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
-              }
-            : { code: 'XLM', isNative: true };
+          assetCode === 'USDC' ? usdcAsset() : { code: 'XLM', isNative: true };
 
-        const memoDetails: MemoDetails = memo ? { type: 'text', value: memo } : { type: 'none' };
+        const effectiveMemo = memo || federationMemo;
+        const memoDetails: MemoDetails = effectiveMemo
+          ? { type: 'text', value: effectiveMemo }
+          : { type: 'none' };
 
         // Validate payment draft against current balance
         const validation = await StellarTransactionValidator.validatePayment({
@@ -267,6 +297,20 @@ export class ToolDispatcher {
 
         const feeInXlm = stroopsToDecimal(BigInt(unsignedDraft.estimatedFeeStroops));
 
+        // First-time recipient check: warn the user when they have never paid this address
+        let isFirstTimeRecipient: boolean | undefined;
+        try {
+          const page = await StellarTransactionHistoryService.getAccountPaymentHistory(
+            activePublicKey,
+            { limit: 50 }
+          );
+          isFirstTimeRecipient = !page.items.some(
+            (item) => item.direction === 'outgoing' && item.counterparty === destinationAddress
+          );
+        } catch {
+          isFirstTimeRecipient = undefined;
+        }
+
         return {
           status: 'DRAFT_PREPARED',
           transactionHash: unsignedDraft.transactionHash,
@@ -275,7 +319,8 @@ export class ToolDispatcher {
           amount,
           assetCode,
           fee: feeInXlm,
-          memo: memo || null,
+          memo: effectiveMemo || null,
+          isFirstTimeRecipient,
           unsignedXdr: unsignedDraft.unsignedXdr,
           notice: 'Draft prepared. Explicit user review and authorization required.',
         };
@@ -290,13 +335,7 @@ export class ToolDispatcher {
         const assetCode = (String(params.assetCode || 'XLM').toUpperCase()) as 'XLM' | 'USDC';
 
         const assetIdent: AssetIdentifier =
-          assetCode === 'USDC'
-            ? {
-                code: 'USDC',
-                isNative: false,
-                issuer: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
-              }
-            : { code: 'XLM', isNative: true };
+          assetCode === 'USDC' ? usdcAsset() : { code: 'XLM', isNative: true };
 
         return await StellarTransactionValidator.validatePayment({
           sourceAddress: activePublicKey,
@@ -327,7 +366,12 @@ export class ToolDispatcher {
 
         let uri = `web+stellar:pay?destination=${activePublicKey}`;
         if (amount) uri += `&amount=${encodeURIComponent(amount)}`;
-        if (assetCode && assetCode !== 'XLM') uri += `&asset_code=${encodeURIComponent(assetCode)}`;
+        if (assetCode && assetCode !== 'XLM') {
+          if (assetCode !== 'USDC') {
+            throw new Error('Only XLM and USDC payment requests are supported.');
+          }
+          uri += `&asset_code=${encodeURIComponent(assetCode)}&asset_issuer=${encodeURIComponent(ENV.usdcIssuer)}`;
+        }
         if (memo) uri += `&memo=${encodeURIComponent(memo)}&memo_type=MEMO_TEXT`;
 
         return {
@@ -372,16 +416,38 @@ export class ToolDispatcher {
       }
 
       case 'getUserPreferences': {
-        const speechRate = await LocalPreferencesService.getPreference('speech_rate', 1.0);
-        const highContrast = await LocalPreferencesService.getPreference('high_contrast', true);
+        const speechRate = await LocalPreferencesService.getPreference(PREFERENCE_KEYS.speechRate, 1.0);
+        const highContrast = await LocalPreferencesService.getPreference(PREFERENCE_KEYS.highContrast, false);
         return { speechRate, highContrast };
       }
 
       case 'updateUserPreference': {
-        const key = String(params.key || '');
-        const value = params.value;
-        await LocalPreferencesService.setPreference(key, value);
-        return { success: true, key, value };
+        const key = String(params.key || '').trim();
+        const rawValue = params.value;
+        if (key === 'speechRate' || key === PREFERENCE_KEYS.speechRate) {
+          const speed = Number(rawValue);
+          if (isNaN(speed) || speed < 0.5 || speed > 2.0) {
+            throw new Error('Speech rate must be a number between 0.5 and 2.0.');
+          }
+          await LocalPreferencesService.setPreference(PREFERENCE_KEYS.speechRate, speed);
+          TTSService.setDefaultRate(speed);
+          return { success: true, key: 'speechRate', value: speed };
+        }
+        if (key === 'highContrast' || key === PREFERENCE_KEYS.highContrast) {
+          const enabled = rawValue === true || String(rawValue).toLowerCase() === 'true';
+          await LocalPreferencesService.setPreference(PREFERENCE_KEYS.highContrast, enabled);
+          return { success: true, key: 'highContrast', value: enabled };
+        }
+        if (key === 'language') {
+          const value = String(rawValue).toLowerCase();
+          const lang = value === 'pcm' || value.includes('pidgin') ? 'pcm' : value === 'en' || value.includes('english') ? 'en' : null;
+          if (!lang) throw new Error('Language must be English or Nigerian Pidgin.');
+          await LanguageService.set(lang);
+          return { success: true, key: 'language', value: lang };
+        }
+        throw new Error(
+          `Preference "${key}" cannot be changed. Allowed preferences: speechRate, highContrast, language.`
+        );
       }
 
       case 'updateSpeechSpeed': {
@@ -389,7 +455,8 @@ export class ToolDispatcher {
         if (isNaN(speed) || speed < 0.5 || speed > 2.0) {
           throw new Error('Speech speed must be a number between 0.5 and 2.0.');
         }
-        await LocalPreferencesService.setPreference('speech_rate', speed);
+        await LocalPreferencesService.setPreference(PREFERENCE_KEYS.speechRate, speed);
+        TTSService.setDefaultRate(speed);
         return { success: true, speechRate: speed };
       }
 
@@ -412,6 +479,92 @@ export class ToolDispatcher {
           hasBiometrics: authStatus.hasHardware,
           biometryType: authStatus.supportedTypes.join(', ') || 'None',
           enrolled: authStatus.isEnrolled,
+        };
+      }
+
+      case 'navigateToScreen': {
+        const screen = String(params.screen || '').trim().toLowerCase();
+        const routeMap: Record<string, { route: string; label: string }> = {
+          wallet: { route: '/wallet', label: 'Wallet' },
+          receive: { route: '/receive', label: 'Receive Payment' },
+          send: { route: '/send', label: 'Send Payment' },
+          contacts: { route: '/contacts', label: 'Contacts' },
+          settings: { route: '/settings', label: 'Settings' },
+          history: { route: '/wallet/history', label: 'Transaction History' },
+          'create-wallet': { route: '/wallet/create', label: 'Recovery Phrase' },
+          'backup-verify': { route: '/wallet/backup-verify', label: 'Backup Verification' },
+          restore: { route: '/wallet/restore', label: 'Restore Wallet' },
+          scan: { route: '/send/scan', label: 'QR Code Scanner' },
+          'enable-usdc': { route: '/wallet?setup=usdc', label: 'USDC Setup' },
+          'cash-out': { route: '/cashout', label: 'Cash Out to Bank' },
+          home: { route: '/', label: 'Home' },
+        };
+        const target = routeMap[screen];
+        if (!target) {
+          throw new Error(`Unknown screen "${screen}".`);
+        }
+        return {
+          success: true,
+          screen,
+          route: target.route,
+          label: target.label,
+        };
+      }
+
+      case 'saveRecentContact': {
+        if (!activePublicKey) {
+          throw new Error('No active wallet connected.');
+        }
+        const name = String(params.name || '').trim();
+        if (name.length < 2) {
+          throw new Error('Please say the name to save this contact as.');
+        }
+        const direction = String(params.which || 'sender').toLowerCase() === 'recipient'
+          ? 'outgoing'
+          : 'incoming';
+        const page = await StellarTransactionHistoryService.getAccountPaymentHistory(
+          activePublicKey,
+          { limit: 20 }
+        );
+        const recent = page.items.find(
+          (item) => item.direction === direction && item.counterparty !== activePublicKey
+        );
+        if (!recent) {
+          throw new Error(
+            direction === 'incoming'
+              ? 'I could not find a recent payment you received.'
+              : 'I could not find a recent payment you sent.'
+          );
+        }
+        const existing = await ContactService.findByAddress(recent.counterparty);
+        if (existing) {
+          throw new Error(`That address is already saved as ${existing.name}.`);
+        }
+        const contact = await ContactService.addContact(name, recent.counterparty);
+        return {
+          success: true,
+          contact,
+          direction,
+          amount: recent.amount,
+          assetCode: recent.assetCode,
+        };
+      }
+
+      case 'shareReceipt': {
+        if (!activePublicKey) {
+          throw new Error('No active wallet connected.');
+        }
+        const receipt = await ReceiptService.getLatest(activePublicKey);
+        if (!receipt) {
+          throw new Error('There are no payments yet to make a receipt for.');
+        }
+        return { receipt, text: ReceiptService.buildReceiptText(receipt) };
+      }
+
+      case 'readRecoveryPhrase': {
+        return {
+          success: true,
+          action: 'START_PRIVATE_PHRASE_READOUT',
         };
       }
 

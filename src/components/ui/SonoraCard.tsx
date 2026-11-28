@@ -2,6 +2,8 @@ import React from 'react';
 import { View, StyleSheet, ViewProps } from 'react-native';
 import { colors } from '../../theme/colors';
 import { spacing } from '../../theme/spacing';
+import { useAppTheme } from '../../providers/ThemeProvider';
+import { highContrastBorderOverride } from '../../theme/highContrast';
 
 export interface SonoraCardProps extends ViewProps {
   children: React.ReactNode;
@@ -14,6 +16,7 @@ export const SonoraCard: React.FC<SonoraCardProps> = ({
   style,
   ...props
 }) => {
+  const { highContrast } = useAppTheme();
   const getVariantStyle = () => {
     switch (variant) {
       case 'flat':
@@ -29,7 +32,17 @@ export const SonoraCard: React.FC<SonoraCardProps> = ({
   };
 
   return (
-    <View style={[styles.base, getVariantStyle(), style]} {...props}>
+    <View
+      style={[
+        styles.base,
+        getVariantStyle(),
+        style,
+        variant !== 'dark'
+          ? highContrastBorderOverride(highContrast, [styles.base, getVariantStyle(), style])
+          : null,
+      ]}
+      {...props}
+    >
       {children}
     </View>
   );

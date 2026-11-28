@@ -1,7 +1,9 @@
 import React from 'react';
 import { Text, TextProps, StyleSheet } from 'react-native';
 import { colors } from '../../theme/colors';
-import { typography } from '../../theme/typography';
+import { typography, interFor } from '../../theme/typography';
+import { useAppTheme } from '../../providers/ThemeProvider';
+import { highContrastTextOverride } from '../../theme/highContrast';
 
 export interface SonoraTextProps extends TextProps {
   variant?: 'display' | 'title' | 'subtitle' | 'body' | 'caption' | 'label' | 'financial';
@@ -19,6 +21,7 @@ export const SonoraText: React.FC<SonoraTextProps> = ({
   style,
   ...props
 }) => {
+  const { highContrast } = useAppTheme();
   const getVariantStyle = () => {
     switch (variant) {
       case 'display':
@@ -43,7 +46,19 @@ export const SonoraText: React.FC<SonoraTextProps> = ({
     <Text
       accessible={true}
       maxFontSizeMultiplier={2.5}
-      style={[styles.base, getVariantStyle(), color ? { color } : null, style]}
+      style={[
+        styles.base,
+        getVariantStyle(),
+        color ? { color } : null,
+        style,
+        highContrastTextOverride(highContrast, [
+          styles.base,
+          getVariantStyle(),
+          color ? { color } : null,
+          style,
+        ]),
+        interFor(StyleSheet.flatten([styles.base, getVariantStyle(), style])),
+      ]}
       {...props}
     >
       {children}

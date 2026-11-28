@@ -19,7 +19,7 @@ export class StellarTransactionAuthorizer {
    * Generates a valid authorization token for an explicitly confirmed transaction.
    */
   public static authorizeTransaction(
-    preparedTx: PreparedPaymentTransaction
+    preparedTx: Pick<PreparedPaymentTransaction, 'transactionHash'>
   ): TransactionAuthorization {
     if (!preparedTx.transactionHash || preparedTx.transactionHash.length !== 64) {
       throw new Error('Cannot authorize transaction without valid 64-character hash.');
@@ -36,7 +36,7 @@ export class StellarTransactionAuthorizer {
    * Validates whether an authorization token is valid for a given transaction.
    */
   public static isAuthorized(
-    preparedTx: PreparedPaymentTransaction,
+    preparedTx: Pick<PreparedPaymentTransaction, 'transactionHash'>,
     authorization?: TransactionAuthorization
   ): boolean {
     if (!authorization) return false;

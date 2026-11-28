@@ -14,6 +14,12 @@ export interface AIStoreState {
   lastSpokenMessage: string | null;
   suggestedQuickReplies: string[];
   speechSpeed: number;
+  /** 'unavailable' when the microphone permission is denied or recognition keeps failing. */
+  micStatus: 'ok' | 'unavailable';
+  /** True after the user turned the microphone off ("Mic off" state). */
+  micPaused: boolean;
+  /** True when the phone has no internet connection. */
+  isOffline: boolean;
 
   // Actions
   addMessage: (message: ConversationTurn) => void;
@@ -23,6 +29,9 @@ export interface AIStoreState {
   setLastSpokenMessage: (text: string | null) => void;
   setSuggestedQuickReplies: (replies: string[]) => void;
   setSpeechSpeed: (speed: number) => void;
+  setMicStatus: (status: 'ok' | 'unavailable') => void;
+  setMicPaused: (paused: boolean) => void;
+  setOffline: (offline: boolean) => void;
   clearConversation: () => void;
 }
 
@@ -34,6 +43,9 @@ export const useAIStore = create<AIStoreState>((set) => ({
   lastSpokenMessage: null,
   suggestedQuickReplies: ['Check Balance', 'Send XLM', 'My Address', 'Help'],
   speechSpeed: 1.0,
+  micStatus: 'ok',
+  micPaused: false,
+  isOffline: false,
 
   addMessage: (message) =>
     set((state) => ({
@@ -52,6 +64,12 @@ export const useAIStore = create<AIStoreState>((set) => ({
     set({ suggestedQuickReplies }),
 
   setSpeechSpeed: (speechSpeed) => set({ speechSpeed }),
+
+  setMicStatus: (micStatus) => set({ micStatus }),
+
+  setMicPaused: (micPaused) => set({ micPaused }),
+
+  setOffline: (isOffline) => set({ isOffline }),
 
   clearConversation: () =>
     set({

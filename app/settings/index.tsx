@@ -1,264 +1,434 @@
-import React, { useState } from 'react';
-import {
-  StyleSheet,
-  View,
-  ScrollView,
-  Alert,
-} from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import React, { useEffect, useState } from 'react';
+import { Alert, Pressable, StyleSheet, View } from 'react-native';
 import { router } from 'expo-router';
-import { AccessibleButton } from '../../src/components/common/AccessibleButton';
-import { AccessibleText } from '../../src/components/common/AccessibleText';
-import { Card } from '../../src/components/common/Card';
+import { Screen, ScreenHeader, SText, BottomTabBar } from '../../src/components/sonora/Primitives';
+import { Icon } from '../../src/components/sonora/Icon';
 import { ScreenReaderAnnouncement } from '../../src/components/accessibility/ScreenReaderAnnouncement';
 import { useAppTheme } from '../../src/providers/ThemeProvider';
 import { useAIStore } from '../../src/store/aiStore';
 import { useWalletStore } from '../../src/store/walletStore';
+import { useAppLockStore } from '../../src/store/appLockStore';
 import { TTSService } from '../../src/services/speech/tts';
 import { HapticsService } from '../../src/services/device/haptics';
 import { StellarTestnetFundingService } from '../../src/services/stellar/stellarTestnetFundingService';
+import { LocalPreferencesService, PREFERENCE_KEYS } from '../../src/services/storage/localStorage';
+import { fetchStellarAccount } from '../../src/services/stellar/account';
+import { LanguageService, AppLanguage } from '../../src/services/i18n/language';
+import { VoicePrefs, VoicePreferences, SpeakMoneyMode } from '../../src/services/preferences/voicePreferences';
+import { say } from '../../src/services/i18n/phrases';
 import { colors } from '../../src/theme/colors';
-import { spacing } from '../../src/theme/spacing';
 
+/* ------------------------------ building blocks ------------------------------ */
+
+const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
+  <View style={styles.section}>
+    <SText size={14} weight="700" tracking={1.1} color={colors.secondary} accessibilityRole="header">
+      {title}
+    </SText>
+    <View style={styles.group}>{children}</View>
+  </View>
+);
+
+const Row: React.FC<{
+  title: string;
+  detail?: string;
+  value?: React.ReactNode;
+  onPress?: () => void;
+  hint?: string;
+  last?: boolean;
+  chevron?: boolean;
+}> = ({ title, detail, value, onPress, hint, last, chevron }) => {
+  const body = (
+    <>
+      <View style={styles.rowText}>
+        <SText size={16} weight="700">
+          {title}
+        </SText>
+        {detail ? (
+          <SText size={14} color={colors.secondary}>
+            {detail}
+          </SText>
+        ) : null}
+      </View>
+      {value}
+      {chevron ? <Icon name="chevronRight" size={20} /> : null}
+    </>
+  );
+  if (!onPress) {
+    return (
+      <View accessible={true} style={[styles.row, last ? null : styles.rule]}>
+        {body}
+      </View>
+    );
+  }
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityHint={hint}
+      onPress={() => {
+        void HapticsService.selection();
+        onPress();
+      }}
+      style={({ pressed }) => [styles.row, last ? null : styles.rule, pressed ? styles.pressed : null]}
+    >
+      {body}
+    </Pressable>
+  );
+};
+
+/** Segmented single-choice control (radio group). */
+function Segmented<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: { value: T; label: string }[];
+  value: T;
+  onChange: (v: T) => void;
+}) {
+  return (
+    <View accessibilityRole="radiogroup" accessibilityLabel={label} style={styles.segmented}>
+      {options.map((o) => {
+        const on = o.value === value;
+        return (
+          <Pressable
+            key={o.value}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: on }}
+            accessibilityLabel={o.label}
+            onPress={() => onChange(o.value)}
+            style={[styles.segment, on ? styles.segmentOn : null]}
+          >
+            <SText size={14} weight="600" color={on ? colors.white : colors.black} center numberOfLines={1}>
+              {o.label}
+            </SText>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+/** On/off switch drawn from the design (word + knob, never colour alone). */
+const Toggle: React.FC<{ label: string; value: boolean; onChange: (v: boolean) => void }> = ({
+  label,
+  value,
+  onChange,
+}) => (
+  <Pressable
+    accessibilityRole="switch"
+    accessibilityLabel={label}
+    accessibilityState={{ checked: value }}
+    onPress={() => onChange(!value)}
+    style={[styles.switch, { backgroundColor: value ? colors.yellow : colors.white, justifyContent: value ? 'flex-end' : 'flex-start' }]}
+  >
+    {value ? (
+      <SText size={13} weight="700" style={styles.switchOn}>
+        On
+      </SText>
+    ) : null}
+    <View style={styles.knob} />
+    {!value ? (
+      <SText size={13} weight="700" style={styles.switchOff}>
+        Off
+      </SText>
+    ) : null}
+  </Pressable>
+);
+
+/* ---------------------------------- screen ---------------------------------- */
+
+/** 33 Settings */
 export default function SettingsScreen() {
   const { highContrast, setHighContrast } = useAppTheme();
   const { speechSpeed, setSpeechSpeed, clearConversation } = useAIStore();
-  const { publicKey } = useWalletStore();
+  const { publicKey, isBackedUp, setBalances } = useWalletStore();
+  const lock = useAppLockStore((s) => s.lock);
 
-  const [announcement, setAnnouncement] = useState<string>('');
-  const [isFunding, setIsFunding] = useState<boolean>(false);
+  const [announcement, setAnnouncement] = useState('');
+  const [language, setLanguage] = useState<AppLanguage>(LanguageService.get());
+  const [prefs, setPrefs] = useState<VoicePreferences>(VoicePrefs.get());
+  const [isFunding, setIsFunding] = useState(false);
 
-  const handleSetSpeed = async (speed: number) => {
-    setSpeechSpeed(speed);
-    await HapticsService.selection();
-    const speedLabel = speed === 0.8 ? 'slower' : speed === 1.2 ? 'faster' : 'normal';
-    const text = `Speech speed set to ${speedLabel}.`;
-    setAnnouncement(text);
-    await TTSService.speak(text, { rate: speed });
-  };
+  useEffect(() => LanguageService.subscribe(setLanguage), []);
+  useEffect(() => VoicePrefs.subscribe(setPrefs), []);
 
-  const toggleContrast = async () => {
-    const next = !highContrast;
-    setHighContrast(next);
-    await HapticsService.impactMedium();
-    const text = next ? 'High contrast mode enabled.' : 'Standard contrast mode enabled.';
+  const confirm = async (text: string) => {
     setAnnouncement(text);
     await TTSService.speak(text);
   };
 
-  const handleClearTranscript = async () => {
-    Alert.alert(
-      'Clear Conversation',
-      'Are you sure you want to delete your conversation history for privacy?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Clear Transcript',
-          style: 'destructive',
-          onPress: async () => {
-            clearConversation();
-            await HapticsService.notificationSuccess();
-            const text = 'Conversation history cleared successfully.';
-            setAnnouncement(text);
-            await TTSService.speak(text);
-          },
-        },
-      ]
+  const setSpeed = async (speed: number) => {
+    setSpeechSpeed(speed);
+    TTSService.setDefaultRate(speed);
+    await LocalPreferencesService.setPreference(PREFERENCE_KEYS.speechRate, speed);
+    await HapticsService.selection();
+    await TTSService.speak(
+      `Speech speed set to ${speed < 1 ? 'slower' : speed > 1 ? 'faster' : 'normal'}.`,
+      { rate: speed }
     );
   };
 
-  const handleFundTestnet = async () => {
-    if (!publicKey) {
-      Alert.alert('No Account', 'Please connect or create a wallet first.');
-      return;
-    }
+  const setLang = async (next: AppLanguage) => {
+    await LanguageService.set(next);
+    await confirm(say('languageSet'));
+  };
+
+  const setSpeakMoney = async (mode: SpeakMoneyMode) => {
+    await VoicePrefs.set('speakMoney', mode);
+    await confirm(
+      mode === 'always'
+        ? 'I will read amounts aloud.'
+        : mode === 'ask'
+          ? 'I will ask before reading amounts aloud.'
+          : 'I will show amounts on screen only.'
+    );
+  };
+
+  const fund = async () => {
+    if (!publicKey || isFunding) return;
     setIsFunding(true);
-    setAnnouncement('Requesting 10,000 Testnet XLM from Friendbot...');
     try {
-      await StellarTestnetFundingService.fundAccount(publicKey);
+      const result = await StellarTestnetFundingService.fundAccount(publicKey);
+      if (!result.success) {
+        await HapticsService.notificationError();
+        await confirm(`Funding did not go through. ${result.message} No test XLM was added.`);
+        return;
+      }
       await HapticsService.notificationSuccess();
-      const text = 'Friendbot funding complete! 10,000 Testnet XLM received.';
-      setAnnouncement(text);
-      await TTSService.speak(text);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Friendbot funding failed';
-      setAnnouncement(`Funding error: ${msg}`);
-      Alert.alert('Funding Error', msg);
+      fetchStellarAccount(publicKey)
+        .then((res) => setBalances(res.balances))
+        .catch(() => {});
+      await confirm('Funding complete. 10,000 test XLM was added to your wallet.');
     } finally {
       setIsFunding(false);
     }
   };
 
+  const clearTranscript = () =>
+    Alert.alert('Clear conversation', 'Delete your conversation history from this phone?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Clear',
+        style: 'destructive',
+        onPress: async () => {
+          clearConversation();
+          await confirm('Conversation history cleared.');
+        },
+      },
+    ]);
+
   return (
-    <SafeAreaView style={styles.safeArea}>
+    <Screen footer={<BottomTabBar />}>
       <ScreenReaderAnnouncement message={announcement} />
-      <ScrollView contentContainerStyle={styles.container}>
-        {/* Back Button */}
-        <AccessibleButton
-          label="← Back to Home"
-          accessibilityHint="Returns to main voice assistant screen"
-          variant="secondary"
-          onPress={() => router.back()}
-          style={styles.backBtn}
+      <ScreenHeader title="Settings" backLabel="Back to assistant" />
+
+      <Section title="VOICE & ASSISTANT">
+        <Row
+          title="Voice"
+          detail={language === 'pcm' ? 'Nigerian Pidgin' : 'English'}
+          hint="Plays a short sample of SONORA's voice"
+          value={
+            <SText size={14} weight="600" style={styles.underline}>
+              Preview
+            </SText>
+          }
+          onPress={() => void TTSService.speak(say('greeting'))}
         />
-
-        <View style={styles.header}>
-          <AccessibleText variant="title" accessibilityRole="header" style={styles.title}>
-            Accessibility & Settings
-          </AccessibleText>
-          <AccessibleText variant="body" style={styles.subtitle}>
-            Adjust voice speed, contrast, data privacy, and Stellar Testnet preferences.
-          </AccessibleText>
+        <View style={[styles.block, styles.rule]}>
+          <SText size={16} weight="700">
+            Speech speed
+          </SText>
+          <Segmented
+            label="Speech speed"
+            value={speechSpeed <= 0.8 ? 'slow' : speechSpeed >= 1.2 ? 'fast' : 'normal'}
+            options={[
+              { value: 'slow', label: '0.8× Slower' },
+              { value: 'normal', label: '1.0× Normal' },
+              { value: 'fast', label: '1.2× Faster' },
+            ]}
+            onChange={(v) => void setSpeed(v === 'slow' ? 0.8 : v === 'fast' ? 1.2 : 1.0)}
+          />
         </View>
-
-        {/* Voice Speech Speed Card */}
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardTitle}>
-            TEXT-TO-SPEECH SPEED
-          </AccessibleText>
-          <AccessibleText variant="body" style={styles.bodyText}>
-            Adjust how fast SONORA speaks responses to you. Current: {speechSpeed}x.
-          </AccessibleText>
-
-          <View style={styles.speedRow}>
-            <AccessibleButton
-              label="0.8x Slower"
-              accessibilityHint="Sets speech playback rate to slower speed"
-              variant={speechSpeed === 0.8 ? 'primary' : 'secondary'}
-              onPress={() => handleSetSpeed(0.8)}
-              style={styles.speedBtn}
-            />
-            <AccessibleButton
-              label="1.0x Normal"
-              accessibilityHint="Sets speech playback rate to normal speed"
-              variant={speechSpeed === 1.0 ? 'primary' : 'secondary'}
-              onPress={() => handleSetSpeed(1.0)}
-              style={styles.speedBtn}
-            />
-            <AccessibleButton
-              label="1.2x Faster"
-              accessibilityHint="Sets speech playback rate to faster speed"
-              variant={speechSpeed === 1.2 ? 'primary' : 'secondary'}
-              onPress={() => handleSetSpeed(1.2)}
-              style={styles.speedBtn}
-            />
+        <View style={[styles.block, styles.rule]}>
+          <SText size={16} weight="700">
+            Language
+          </SText>
+          <Segmented
+            label="Spoken language"
+            value={language}
+            options={[
+              { value: 'en', label: 'English' },
+              { value: 'pcm', label: 'Pidgin' },
+            ]}
+            onChange={(v) => void setLang(v)}
+          />
+        </View>
+        <View style={[styles.block, styles.rule]}>
+          <View style={styles.rowText}>
+            <SText size={16} weight="700">
+              Speak money aloud
+            </SText>
+            <SText size={14} color={colors.secondary}>
+              Balances, history and incoming amounts. Payment reviews are always read in full.
+            </SText>
           </View>
-        </Card>
-
-        {/* Visual Contrast Card */}
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardTitle}>
-            VISUAL ACCESSIBILITY
-          </AccessibleText>
-          <AccessibleText variant="body" style={styles.bodyText}>
-            Toggle high contrast color scheme for improved readability on AMOLED displays.
-          </AccessibleText>
-
-          <AccessibleButton
-            label={highContrast ? 'High Contrast Mode: ON' : 'High Contrast Mode: OFF'}
-            accessibilityHint="Toggles high contrast color theme"
-            variant={highContrast ? 'primary' : 'secondary'}
-            onPress={toggleContrast}
-            style={styles.actionBtn}
+          <Segmented
+            label="Speak money aloud"
+            value={prefs.speakMoney}
+            options={[
+              { value: 'always', label: 'Always' },
+              { value: 'ask', label: 'Ask first' },
+              { value: 'screen', label: 'Screen only' },
+            ]}
+            onChange={(v) => void setSpeakMoney(v)}
           />
-        </Card>
+        </View>
+        <Row
+          title="Continuous conversation"
+          detail="Keep listening after I reply"
+          last
+          value={
+            <Toggle
+              label="Continuous conversation"
+              value={prefs.continuousListening}
+              onChange={(v) => {
+                void VoicePrefs.set('continuousListening', v);
+                void confirm(v ? 'I will keep listening after I reply.' : 'Tap Talk each time you want to speak.');
+              }}
+            />
+          }
+        />
+      </Section>
 
-        {/* Privacy & Conversation Hygiene Card */}
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardTitle}>
-            PRIVACY & DATA HYGIENE
-          </AccessibleText>
-          <AccessibleText variant="body" style={styles.bodyText}>
-            SONORA never sends your recovery phrase or private keys to external AI models or cloud storage.
-          </AccessibleText>
+      <Section title="ACCESSIBILITY">
+        <Row title="Text size" value={<SText size={15} color={colors.textBody}>Follows phone</SText>} />
+        <Row
+          title="Haptic feedback"
+          value={
+            <Toggle
+              label="Haptic feedback"
+              value={prefs.hapticsEnabled}
+              onChange={(v) => {
+                void VoicePrefs.set('hapticsEnabled', v);
+                HapticsService.setEnabled(v);
+                void confirm(v ? 'Vibrations on.' : 'Vibrations off.');
+              }}
+            />
+          }
+        />
+        <Row
+          title="High contrast"
+          detail="Pure black text and stronger outlines"
+          value={
+            <Toggle
+              label="High contrast"
+              value={highContrast}
+              onChange={(v) => {
+                setHighContrast(v);
+                void confirm(v ? 'High contrast on.' : 'High contrast off.');
+              }}
+            />
+          }
+        />
+        <Row title="Reduced motion" last value={<SText size={15} color={colors.textBody}>Follows phone</SText>} />
+      </Section>
 
-          <AccessibleButton
-            label="Clear Conversation Transcript"
-            accessibilityHint="Permanently clears your spoken chat history from this device"
-            variant="danger"
-            onPress={handleClearTranscript}
-            style={styles.actionBtn}
-          />
-        </Card>
-
-        {/* Stellar Testnet Faucet Card */}
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardTitle}>
-            STELLAR TESTNET FUNDING
-          </AccessibleText>
-          <AccessibleText variant="body" style={styles.bodyText}>
-            Need test XLM? Request free test funds directly from Stellar Friendbot.
-          </AccessibleText>
-
-          <AccessibleButton
-            label={isFunding ? 'Funding from Friendbot...' : 'Request 10,000 Test XLM'}
-            accessibilityHint="Requests test funds for testing payments on Stellar Testnet"
-            variant="primary"
-            onPress={handleFundTestnet}
-            disabled={isFunding}
-            style={styles.fundBtn}
-          />
-        </Card>
-      </ScrollView>
-    </SafeAreaView>
+      <Section title="WALLET & PRIVACY">
+        <Row title="Network" value={<SText size={15} weight="700">Stellar Testnet</SText>} />
+        <Row
+          title="Recovery phrase"
+          hint={isBackedUp ? 'Opens your recovery phrase after fingerprint or PIN' : 'Starts the backup check'}
+          onPress={() => router.push(isBackedUp ? '/wallet/create' : '/wallet/backup-verify')}
+          value={
+            isBackedUp ? (
+              <View style={styles.status}>
+                <Icon name="check" size={16} color={colors.successText} strokeWidth={3} />
+                <SText size={14} weight="700" color={colors.successText}>
+                  Backed up
+                </SText>
+              </View>
+            ) : (
+              <View style={styles.status}>
+                <Icon name="alert" size={16} color={colors.warningText} strokeWidth={2.4} />
+                <SText size={14} weight="700" color={colors.warningText}>
+                  Not verified
+                </SText>
+              </View>
+            )
+          }
+        />
+        <Row title="Wallet overview" detail="Balances, USDC, funding" chevron onPress={() => router.push('/wallet')} />
+        <Row title="Cash out to bank" detail="Test provider, 1 to 10 per cash-out" chevron onPress={() => router.push('/cashout' as never)} />
+        <Row
+          title={isFunding ? 'Funding…' : 'Get test XLM'}
+          detail="Adds 10,000 test XLM from Friendbot"
+          onPress={publicKey ? () => void fund() : undefined}
+        />
+        <Row title="Voice guide" detail="What you can say to SONORA" chevron onPress={() => router.push('/onboarding/assistant' as never)} />
+        <Row title="Clear conversation" detail="Deletes the transcript from this phone" onPress={clearTranscript} />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityHint="Locks SONORA until you use your fingerprint or PIN"
+          onPress={() => {
+            void HapticsService.impactMedium();
+            lock();
+          }}
+          style={({ pressed }) => [styles.row, pressed ? styles.pressed : null]}
+        >
+          <Icon name="lock" size={20} />
+          <SText size={16} weight="700">
+            Lock wallet now
+          </SText>
+        </Pressable>
+      </Section>
+    </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: colors.brandMilky,
+  pressed: { opacity: 0.7 },
+  underline: { textDecorationLine: 'underline' },
+  section: { gap: 8 },
+  group: {
+    borderRadius: 20,
+    backgroundColor: colors.white,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    paddingHorizontal: 16,
   },
-  container: {
-    padding: spacing.md,
-    paddingBottom: spacing.xxl,
-  },
-  backBtn: {
-    alignSelf: 'flex-start',
-    marginBottom: spacing.sm,
-  },
-  header: {
-    marginBottom: spacing.md,
-  },
-  title: {
-    fontSize: 26,
-    fontWeight: 'bold',
-    color: colors.brandBlack,
-  },
-  subtitle: {
-    color: colors.brandSecondaryText,
-    marginTop: spacing.xs,
-    lineHeight: 20,
-  },
-  card: {
-    backgroundColor: colors.brandWhite,
-    borderColor: colors.brandBorder,
-    borderWidth: 1,
-    marginBottom: spacing.md,
-  },
-  cardTitle: {
-    color: colors.brandBlack,
-    marginBottom: spacing.sm,
-    letterSpacing: 1,
-  },
-  bodyText: {
-    color: colors.brandSecondaryText,
-    lineHeight: 22,
-    marginBottom: spacing.sm,
-  },
-  speedRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  speedBtn: {
+  row: { minHeight: 60, flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8 },
+  rule: { borderBottomWidth: 1.5, borderBottomColor: colors.border },
+  rowText: { flex: 1, gap: 2 },
+  block: { gap: 8, paddingVertical: 12 },
+  segmented: { flexDirection: 'row', gap: 6 },
+  segment: {
     flex: 1,
     minHeight: 48,
+    borderRadius: 12,
+    borderWidth: 2,
+    borderColor: colors.black,
+    backgroundColor: colors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
   },
-  actionBtn: {
-    marginTop: spacing.xs,
+  segmentOn: { backgroundColor: colors.black },
+  switch: {
+    width: 76,
+    height: 40,
+    borderRadius: 999,
+    borderWidth: 2,
+    borderColor: colors.black,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 4,
+    gap: 6,
   },
-  fundBtn: {
-    marginTop: spacing.xs,
-    backgroundColor: colors.brandYellow,
-  },
+  knob: { width: 28, height: 28, borderRadius: 14, backgroundColor: colors.black },
+  switchOn: { paddingLeft: 6 },
+  switchOff: { paddingRight: 6 },
+  status: { flexDirection: 'row', alignItems: 'center', gap: 6 },
 });

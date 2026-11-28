@@ -1,24 +1,19 @@
 import React, { useState } from 'react';
-import {
-  StyleSheet,
-  View,
-  ScrollView,
-  TextInput,
-  Alert,
-} from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { Alert, StyleSheet, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
-import { AccessibleButton } from '../../src/components/common/AccessibleButton';
-import { AccessibleText } from '../../src/components/common/AccessibleText';
-import { Card } from '../../src/components/common/Card';
 import { ScreenReaderAnnouncement } from '../../src/components/accessibility/ScreenReaderAnnouncement';
 import { useWallet } from '../../src/hooks/useWallet';
 import { MnemonicService } from '../../src/services/wallet/mnemonicService';
+import { WalletExistsError } from '../../src/services/wallet/walletCreationService';
+import { DeviceAuthenticationService } from '../../src/services/security/deviceAuthenticationService';
+import { ClipboardService } from '../../src/services/device/clipboard';
 import { HapticsService } from '../../src/services/device/haptics';
 import { TTSService } from '../../src/services/speech/tts';
 import { colors } from '../../src/theme/colors';
-import { spacing } from '../../src/theme/spacing';
+
+import { Screen, ScreenHeader, SText, SectionLabel, Notice } from '../../src/components/sonora/Primitives';
+import { Button } from '../../src/components/sonora/Button';
 
 export default function RestoreWalletScreen() {
   const { restoreWallet, isLoading } = useWallet();
@@ -38,9 +33,11 @@ export default function RestoreWalletScreen() {
     const text = await Clipboard.getStringAsync();
     if (text) {
       setPhraseInput(text);
+      // A recovery phrase must not linger on the clipboard where other apps can read it
+      await ClipboardService.clear();
       await HapticsService.selection();
       const count = MnemonicService.splitMnemonic(text).length;
-      setAnnouncement(`Pasted ${count} words from clipboard.`);
+      setAnnouncement(`Pasted ${count} words from clipboard. Clipboard has been cleared for your safety.`);
     }
   };
 
@@ -59,8 +56,13 @@ export default function RestoreWalletScreen() {
       return;
     }
 
+    await performRestore(false);
+  };
+
+  const performRestore = async (replaceExisting: boolean) => {
     try {
-      await restoreWallet(phraseInput);
+      await restoreWallet(phraseInput, '', { replaceExisting });
+      setPhraseInput('');
       await HapticsService.notificationSuccess();
       await TTSService.speak('Wallet restored successfully from recovery phrase.');
       Alert.alert(
@@ -70,164 +72,138 @@ export default function RestoreWalletScreen() {
       );
     } catch (err) {
       await HapticsService.notificationError();
+      if (err instanceof WalletExistsError) {
+        const warning =
+          'Warning. A different wallet already exists on this device. Restoring will permanently replace it. Only continue if you have the recovery phrase for the current wallet written down.';
+        setErrorStatus(warning);
+        await TTSService.speak(warning);
+        Alert.alert('Replace Existing Wallet?', warning, [
+          { text: 'Keep Current Wallet', style: 'cancel' },
+          {
+            text: 'Replace Wallet',
+            style: 'destructive',
+            onPress: async () => {
+              const auth = await DeviceAuthenticationService.authenticate(
+                'Confirm replacing your existing wallet'
+              );
+              if (!auth.success) {
+                const msg = auth.error || 'Authentication failed. Your current wallet was kept.';
+                setErrorStatus(msg);
+                await TTSService.speak(msg);
+                return;
+              }
+              await performRestore(true);
+            },
+          },
+        ]);
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Wallet restoration failed.';
       setErrorStatus(msg);
-      await TTSService.speak('Wallet restoration encountered an error.');
+      await TTSService.speak(`Wallet restoration failed. ${msg}`);
     }
   };
 
+  const target = wordCount > 12 ? 24 : 12;
+  const countLabel = wordCount === 0 ? 'No words yet' : `${wordCount} of ${target} words`;
+
   return (
-    <SafeAreaView style={styles.safeArea}>
+    <Screen
+      footer={
+        <View style={styles.footer}>
+          <Button
+            label={isLoading ? 'Restoring…' : 'Restore wallet'}
+            size="large"
+            icon="restore"
+            loading={isLoading}
+            disabled={wordCount === 0}
+            accessibilityHint="Checks the phrase and restores your Stellar Testnet wallet on this phone"
+            onPress={() => void handleRestore()}
+          />
+        </View>
+      }
+    >
       <ScreenReaderAnnouncement message={announcement} />
-      <ScrollView contentContainerStyle={styles.container}>
-        {/* Header */}
-        <View style={styles.header}>
-          <AccessibleText variant="title" accessibilityRole="header" style={styles.title}>
-            Restore Wallet
-          </AccessibleText>
-          <AccessibleText variant="subtitle" style={styles.subtitle}>
-            Enter your 24-word or 12-word recovery phrase
-          </AccessibleText>
-        </View>
+      <ScreenHeader title="Restore wallet." showTestnet />
+      <SText size={18} color={colors.textBody} lineHeight={27}>
+        Type or paste your 12 or 24 recovery words, separated by spaces. They never leave this phone.
+      </SText>
 
-        {/* Input Card */}
-        <Card style={styles.inputCard}>
-          <AccessibleText variant="label" style={styles.inputLabel}>
-            RECOVERY PHRASE
-          </AccessibleText>
-          <TextInput
-            style={styles.textInput}
-            multiline
-            numberOfLines={4}
-            value={phraseInput}
-            onChangeText={handleTextChange}
-            placeholder="e.g. apple banana cherry dog elephant..."
-            placeholderTextColor={colors.textMuted}
-            autoCapitalize="none"
-            autoCorrect={false}
-            autoComplete="off"
-            accessible={true}
-            accessibilityLabel="Recovery phrase input"
-            accessibilityHint="Type or paste your recovery phrase separated by spaces"
-          />
-
-          <View style={styles.counterRow}>
-            <AccessibleText variant="caption" style={styles.counterText}>
-              Word count: {wordCount} (requires 24 words, or 12 words)
-            </AccessibleText>
-            {phraseInput.length > 0 && (
-              <AccessibleButton
-                label="Clear"
-                variant="secondary"
-                onPress={handleClear}
-                style={styles.clearBtn}
-              />
-            )}
+      <View style={styles.card}>
+        <View style={styles.rowBetween}>
+          <SectionLabel>RECOVERY PHRASE</SectionLabel>
+          <View accessible={true} accessibilityLiveRegion="polite" accessibilityLabel={countLabel} style={styles.countPill}>
+            <SText size={13} weight="700">
+              {countLabel}
+            </SText>
           </View>
-        </Card>
-
-        {/* Error Feedback */}
-        {errorStatus ? (
-          <AccessibleText
-            variant="caption"
-            style={styles.errorText}
-            accessibilityLiveRegion="assertive"
-          >
-            {errorStatus}
-          </AccessibleText>
-        ) : null}
-
-        {/* Action Buttons */}
-        <View style={styles.actionsContainer}>
-          <AccessibleButton
-            label="Paste from Clipboard"
-            accessibilityHint="Pastes recovery phrase from device clipboard"
+        </View>
+        <TextInput
+          style={styles.textInput}
+          multiline
+          numberOfLines={5}
+          value={phraseInput}
+          onChangeText={handleTextChange}
+          placeholder="word1 word2 word3 …"
+          placeholderTextColor={colors.secondary}
+          autoCapitalize="none"
+          autoCorrect={false}
+          autoComplete="off"
+          importantForAutofill="no"
+          spellCheck={false}
+          accessibilityLabel="Recovery phrase"
+          accessibilityHint="Type or paste your recovery words separated by spaces"
+        />
+        <View style={styles.row10}>
+          <Button label="Paste" icon="copy" variant="secondary" size="compact" onPress={() => void handlePasteClipboard()} style={styles.flex} />
+          <Button
+            label="Clear"
+            icon="x"
             variant="secondary"
-            onPress={handlePasteClipboard}
-            style={styles.button}
-          />
-
-          <AccessibleButton
-            label={isLoading ? 'Restoring Wallet...' : 'Restore Wallet'}
-            accessibilityHint="Restores the wallet and derives your Stellar Testnet account"
-            variant="primary"
-            onPress={handleRestore}
-            disabled={wordCount === 0 || isLoading}
-            style={styles.button}
+            size="compact"
+            disabled={phraseInput.length === 0}
+            onPress={handleClear}
+            style={styles.flex}
           />
         </View>
-      </ScrollView>
-    </SafeAreaView>
+      </View>
+
+      {errorStatus ? (
+        <Notice kind="danger" icon="alert">
+          {errorStatus}
+        </Notice>
+      ) : null}
+
+      <Notice icon="shield">Pasting clears your clipboard right away, so other apps cannot read your words.</Notice>
+    </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: colors.milky,
-  },
-  container: {
-    padding: spacing.md,
-    paddingBottom: spacing.xxl,
-  },
-  header: {
-    marginBottom: spacing.md,
-  },
-  title: {
-    fontSize: 26,
-    color: colors.black,
-    fontWeight: '800',
-  },
-  subtitle: {
-    color: colors.secondary,
-    marginTop: spacing.xs,
-  },
-  inputCard: {
-    marginBottom: spacing.md,
+  flex: { flex: 1 },
+  footer: { paddingHorizontal: 20, paddingBottom: 16, paddingTop: 8 },
+  row10: { flexDirection: 'row', gap: 10 },
+  rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+  card: {
+    gap: 12,
+    padding: 16,
+    borderRadius: 22,
     backgroundColor: colors.white,
-    borderColor: colors.border,
-    borderWidth: 1.5,
+    borderWidth: 2,
+    borderColor: colors.black,
   },
-  inputLabel: {
-    color: colors.black,
-    fontWeight: '700',
-    marginBottom: spacing.sm,
-  },
+  countPill: { paddingVertical: 4, paddingHorizontal: 10, borderRadius: 999, backgroundColor: colors.milky },
   textInput: {
-    backgroundColor: colors.milky,
-    borderColor: colors.border,
+    minHeight: 140,
+    borderRadius: 16,
     borderWidth: 1.5,
-    borderRadius: 12,
-    padding: spacing.md,
+    borderColor: colors.border,
+    backgroundColor: colors.milky,
+    padding: 14,
+    fontSize: 18,
+    lineHeight: 26,
     color: colors.black,
-    fontSize: 16,
-    lineHeight: 24,
-    minHeight: 120,
+    fontFamily: 'Inter_500Medium',
     textAlignVertical: 'top',
-  },
-  counterRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: spacing.sm,
-  },
-  counterText: {
-    color: colors.secondary,
-  },
-  clearBtn: {
-    paddingHorizontal: spacing.sm,
-  },
-  errorText: {
-    color: colors.danger,
-    marginBottom: spacing.md,
-    textAlign: 'center',
-    fontWeight: 'bold',
-  },
-  actionsContainer: {
-    gap: spacing.md,
-    marginTop: spacing.md,
-  },
-  button: {
-    width: '100%',
   },
 });

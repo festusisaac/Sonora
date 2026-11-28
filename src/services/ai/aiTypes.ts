@@ -25,6 +25,8 @@ export interface ConversationTurn {
   content: string;
   toolCalls?: AIToolCall[];
   toolCallId?: string;
+  /** Name of the tool whose result this turn carries (role === 'tool'). */
+  toolName?: string;
   timestamp: number;
 }
 
@@ -43,7 +45,16 @@ export type AIIntent =
   | 'stop'
   | 'help'
   | 'adjust_speech'
+  | 'navigate'
   | 'confirm_choice'
+  | 'confirm_payment'
+  | 'affirm'
+  | 'enable_usdc'
+  | 'scan_qr'
+  | 'save_recent_contact'
+  | 'share_receipt'
+  | 'set_language'
+  | 'cash_out'
   | 'greeting'
   | 'general_query'
   | 'unknown';
@@ -80,6 +91,8 @@ export interface PaymentDraftContext {
   isDisambiguating?: boolean;
   disambiguationCandidates?: DisambiguationCandidate[];
   missingFields?: ('recipient' | 'amount' | 'asset')[];
+  /** True when the user has never sent a payment to this address before. */
+  isFirstTimeRecipient?: boolean;
 }
 
 export interface AIResponse {
@@ -88,6 +101,7 @@ export interface AIResponse {
   intent?: AIIntent;
   suggestedQuickReplies?: string[];
   workflowState?: WorkflowStep;
+  isOfflineFallback?: boolean;
 }
 
 export interface ToolParameterProperty {

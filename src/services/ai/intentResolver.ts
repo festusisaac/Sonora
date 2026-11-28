@@ -7,6 +7,17 @@ export interface ExtractedEntities {
   memo?: string;
   choiceIndex?: number;
   speechSpeed?: number;
+  screen?: string;
+  /** Name to save a contact under. */
+  contactName?: string;
+  /** Address (G... or federation) for a new contact. */
+  contactAddress?: string;
+  /** Which recent counterparty to save: the last sender (incoming) or recipient (outgoing). */
+  contactDirection?: 'incoming' | 'outgoing';
+  /** What the QR scan is for. */
+  scanPurpose?: 'pay' | 'contact';
+  /** Requested spoken language. */
+  language?: 'en' | 'pcm';
 }
 
 export interface IntentResolutionResult {
@@ -70,6 +81,79 @@ export class IntentResolver {
       return { intent: 'cancel', confidence: 1.0, entities: {}, rawText };
     }
 
+    // 2.1 Language switching ("speak pidgin", "talk english", "abeg talk pidgin")
+    if (
+      /\b(pidgin|english)\b/.test(text) &&
+      /\b(speak|talk|use|switch|change|set|reply|answer|language)\b/.test(text)
+    ) {
+      return {
+        intent: 'set_language',
+        confidence: 0.95,
+        entities: { language: text.includes('pidgin') ? 'pcm' : 'en' },
+        rawText,
+      };
+    }
+
+    // 2.2 Explicit payment authorization. Only deliberate phrases count:
+    // "yes", "ok", "continue" or numbers must NEVER authorize a payment.
+    if (this.isExplicitPaymentConfirmation(text)) {
+      return { intent: 'confirm_payment', confidence: 1.0, entities: {}, rawText };
+    }
+
+    // 2.3 Generic affirmations (never authorize anything on their own)
+    if (this.isAffirmation(text)) {
+      return { intent: 'affirm', confidence: 0.9, entities: {}, rawText };
+    }
+
+    // 2.35 Contacts without dictating addresses
+    const recent = this.extractSaveRecentContact(text);
+    if (recent) {
+      return { intent: 'save_recent_contact', confidence: 0.95, entities: recent, rawText };
+    }
+    if (/\b(add|save|new|create)\s+(?:a\s+)?(?:new\s+)?contact\b/.test(text)) {
+      return {
+        intent: 'add_contact',
+        confidence: 0.9,
+        entities: this.extractNewContact(rawText),
+        rawText,
+      };
+    }
+
+    // 2.355 Cash out to a bank account (before "send", which "send 5000 naira to my bank" contains)
+    if (/\b(cash ?out|withdraw|withdrawal)\b/.test(text) || /\b(to|into) my bank\b/.test(text)) {
+      return { intent: 'cash_out', confidence: 0.95, entities: {}, rawText };
+    }
+
+    // 2.36 Receipts
+    if (/\breceipt\b/.test(text)) {
+      return { intent: 'share_receipt', confidence: 0.95, entities: {}, rawText };
+    }
+
+    // 2.4 USDC trustline setup and QR scanning
+    if (
+      /\b(enable|add|activate|set ?up|turn on|allow)\b.*\busdc\b/.test(text) ||
+      text.includes('usdc trustline') ||
+      text.includes('trust usdc')
+    ) {
+      return { intent: 'enable_usdc', confidence: 0.95, entities: {}, rawText };
+    }
+    if (
+      /\bscan\b/.test(text) &&
+      (text.includes('qr') || text.includes('code') || text.includes('address') || text.includes('contact'))
+    ) {
+      return {
+        intent: 'scan_qr',
+        confidence: 0.95,
+        entities: { scanPurpose: text.includes('contact') ? 'contact' : 'pay' },
+        rawText,
+      };
+    }
+
+    // 2.45 Restore an existing wallet from a recovery phrase
+    if (/\brestore\b/.test(text) && /\b(wallet|account|phrase|words)\b/.test(text)) {
+      return { intent: 'navigate', confidence: 0.95, entities: { screen: 'restore' }, rawText };
+    }
+
     // 2.5 Wallet Creation / Onboarding / Setup commands (Standard English & Colloquial patterns)
     if (
       text.includes('create wallet') ||
@@ -87,8 +171,7 @@ export class IntentResolver {
       text.includes('setup wallet') ||
       text.includes('set up wallet') ||
       text.includes('open a wallet') ||
-      text.includes('open wallet') ||
-      text.includes('open account') ||
+      text.includes('open a new wallet') ||
       text.includes('open an account') ||
       text.includes('make account') ||
       text.includes('generate wallet') ||
@@ -106,6 +189,39 @@ export class IntentResolver {
       text.includes('create new wallet')
     ) {
       return { intent: 'create_wallet', confidence: 1.0, entities: {}, rawText };
+    }
+
+    // 2.6 Navigation commands ("open the wallet page", "go to settings", etc.)
+    if (
+      text.includes('open ') ||
+      text.includes('go to ') ||
+      text.includes('show me the ') ||
+      text.includes('take me to ')
+    ) {
+      if (text.includes('wallet page') || text.includes('wallet screen') || text === 'open wallet' || text === 'go to wallet') {
+        return { intent: 'navigate', confidence: 0.95, entities: { screen: 'wallet' }, rawText };
+      }
+      if (text.includes('settings')) {
+        return { intent: 'navigate', confidence: 0.95, entities: { screen: 'settings' }, rawText };
+      }
+      if (text.includes('contact')) {
+        return { intent: 'navigate', confidence: 0.95, entities: { screen: 'contacts' }, rawText };
+      }
+      if (text.includes('history') || text.includes('transactions')) {
+        return { intent: 'navigate', confidence: 0.95, entities: { screen: 'history' }, rawText };
+      }
+      if (text.includes('receive')) {
+        return { intent: 'navigate', confidence: 0.95, entities: { screen: 'receive' }, rawText };
+      }
+      if (text.includes('send')) {
+        return { intent: 'navigate', confidence: 0.95, entities: { screen: 'send' }, rawText };
+      }
+      if (text.includes('recovery phrase') || text.includes('backup')) {
+        return { intent: 'navigate', confidence: 0.95, entities: { screen: 'backup-verify' }, rawText };
+      }
+      if (text.includes('home')) {
+        return { intent: 'navigate', confidence: 0.95, entities: { screen: 'home' }, rawText };
+      }
     }
 
     // 3. Repeat commands
@@ -296,10 +412,108 @@ export class IntentResolver {
     };
   }
 
-  private static extractChoice(text: string): number | undefined {
-    if (text === 'yes' || text === 'confirm' || text === 'proceed' || text === 'send am' || text === 'continue') {
-      return 1;
+  /**
+   * Deliberate payment-authorization phrases. "confirm" on its own is accepted because it
+   * is a specific, intentional word; generic agreement ("yes", "ok") is not.
+   */
+  private static isExplicitPaymentConfirmation(text: string): boolean {
+    const t = text.replace(/[.!,]/g, '').trim();
+    return /^(yes |yes i |i )?(confirm|confirmed|confirm (the |this |my )?payment|confirm and send|authori[sz]e|authori[sz]e (the |this |my )?payment|send (the |this )?payment now)$/.test(
+      t
+    );
+  }
+
+  private static capitalizeName(raw: string): string {
+    return raw
+      .replace(/\b(to|in|into)\s+(my\s+)?contacts?\b.*$/, '')
+      .replace(/[.!,?]/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 4)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+      .join(' ');
+  }
+
+  /**
+   * "Save the last sender as Amina", "add that person as David", "save recipient as Mum".
+   */
+  private static extractSaveRecentContact(text: string): ExtractedEntities | null {
+    const match = text.match(
+      /^(?:please\s+)?(?:save|add|store)\s+(?:the\s+|that\s+|this\s+|my\s+)?(?:last\s+|latest\s+|recent\s+)?(sender|payer|person|recipient|receiver|him|her|them)\b(?:\s+(?:as|to\s+contacts\s+as|named|called)\s+(.+))?$/
+    );
+    if (!match) return null;
+    const who = match[1];
+    const name = match[2] ? this.capitalizeName(match[2]) : undefined;
+    return {
+      contactDirection: who === 'recipient' || who === 'receiver' ? 'outgoing' : 'incoming',
+      contactName: name || undefined,
+    };
+  }
+
+  /**
+   * "Add contact Amina G...", "add contact Amina, amina star example dot com".
+   */
+  private static extractNewContact(rawText: string): ExtractedEntities {
+    let rest = rawText.trim();
+    let address: string | undefined;
+
+    const g = rest.match(/\b(G[A-Z2-7]{55})\b/i);
+    if (g) {
+      address = g[1].toUpperCase();
+      rest = rest.replace(g[0], ' ');
+    } else {
+      const typedFed = rest.match(/([^\s*]+\*[^\s*]+\.[^\s*]+)/);
+      const spokenFed = rest.match(
+        /([a-z0-9._-]+)\s+(?:star|asterisk)\s+([a-z0-9-]+(?:\s+dot\s+[a-z0-9-]+)+)/i
+      );
+      if (typedFed) {
+        address = typedFed[1].toLowerCase();
+        rest = rest.replace(typedFed[0], ' ');
+      } else if (spokenFed) {
+        address = `${spokenFed[1]}*${spokenFed[2].replace(/\s+dot\s+/gi, '.')}`.toLowerCase();
+        rest = rest.replace(spokenFed[0], ' ');
+      }
     }
+
+    const filler = new Set([
+      'add', 'save', 'new', 'create', 'a', 'contact', 'as', 'with', 'address', 'named',
+      'called', 'for', 'the', 'their', 'his', 'her', 'is', 'and', 'please',
+    ]);
+    const nameWords = rest
+      .replace(/[.,!?]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w && !filler.has(w.toLowerCase()));
+    const contactName = nameWords.length ? this.capitalizeName(nameWords.join(' ')) : undefined;
+
+    return {
+      contactName,
+      contactAddress: address,
+      // Backward-compatible fields
+      recipient: address && address.startsWith('G') ? address : undefined,
+      memo: contactName ? contactName.toLowerCase() : undefined,
+    };
+  }
+
+  private static isAffirmation(text: string): boolean {
+    const t = text.replace(/[.!,]/g, '').trim();
+    return [
+      'yes',
+      'yeah',
+      'yep',
+      'ok',
+      'okay',
+      'sure',
+      'proceed',
+      'continue',
+      'go ahead',
+      'send am',
+      'do it',
+      'alright',
+    ].includes(t);
+  }
+
+  private static extractChoice(text: string): number | undefined {
     if (text === 'first' || text === 'first one' || text === 'option 1' || text === 'number 1' || text === '1') {
       return 1;
     }

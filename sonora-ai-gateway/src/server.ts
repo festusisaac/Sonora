@@ -2,7 +2,7 @@ import fastify, { FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import { z } from 'zod';
-import { config, getSafeConfig } from './config/env';
+import { config, getSafeConfig, DEFAULT_DEV_TOKEN } from './config/env';
 import { authenticateRequest } from './middleware/auth';
 import { GeminiGatewayClient } from './services/gemini/geminiClient';
 import { ElevenLabsClient } from './services/tts/elevenLabsClient';
@@ -18,6 +18,7 @@ const chatRequestSchema = z.object({
       role: z.enum(['user', 'assistant', 'tool']),
       content: z.string(),
       toolCallId: z.string().optional(),
+      name: z.string().max(64).optional(),
     })
   ).min(1, 'At least one message is required'),
   tools: z.array(z.any()).optional(),
@@ -120,12 +121,14 @@ export function buildServer(): FastifyInstance {
 
   // Direct audio stream endpoint for native audio players
   app.get('/v1/tts/stream', async (request, reply) => {
-    const query = request.query as { text?: string; token?: string; voiceId?: string };
-    if (!query.token || query.token !== config.GATEWAY_AUTH_TOKEN) {
-      return reply.status(401).send({
-        statusCode: 401,
-        error: 'Unauthorized',
-        message: 'Valid client authorization token required',
+    // Authenticated by the onRequest hook via the Authorization header (never a query token)
+    const query = request.query as { text?: string; voiceId?: string };
+
+    if (query.text && query.text.length > 2000) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'text exceeds 2000 characters limit',
       });
     }
 
@@ -170,6 +173,10 @@ export function buildServer(): FastifyInstance {
     }
 
     try {
+      // Privacy: never log what the user said (financial conversations). Metadata only.
+      console.log(
+        `[Gateway] /v1/ai/chat screen=${String(parseResult.data.context?.currentScreen || '/')} turns=${parseResult.data.messages.length}`
+      );
       const response = await geminiClient.generateChatResponse(
         parseResult.data as GatewayChatRequest
       );
@@ -198,6 +205,15 @@ export function buildServer(): FastifyInstance {
 
 // Start server when executed directly
 if (require.main === module) {
+  if (config.GATEWAY_AUTH_TOKEN === DEFAULT_DEV_TOKEN) {
+    console.warn(
+      '[Gateway] WARNING: GATEWAY_AUTH_TOKEN is the public development default. Set a secret value (and the same EXPO_PUBLIC_AI_GATEWAY_TOKEN in the app build) before deploying.'
+    );
+    if (process.env.NODE_ENV === 'production') {
+      console.error('[Gateway] Refusing to start in production with the default token.');
+      process.exit(1);
+    }
+  }
   const server = buildServer();
   server.listen({ port: config.PORT, host: config.HOST }, (err, address) => {
     if (err) {

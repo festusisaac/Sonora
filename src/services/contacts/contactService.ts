@@ -1,10 +1,13 @@
 import { LocalPreferencesService } from '../storage/localStorage';
 import { validateStellarAddress } from '../stellar/validation';
+import { StellarFederationService } from '../stellar/stellarFederationService';
 
 export interface Contact {
   id: string;
   name: string;
   address: string;
+  /** Federation address the contact was saved from (name*domain.com), if any. */
+  federationAddress?: string;
   createdAt: number;
 }
 
@@ -25,7 +28,11 @@ export class ContactService {
   /**
    * Save or add a new verified contact
    */
-  public static async addContact(name: string, address: string): Promise<Contact> {
+  public static async addContact(
+    name: string,
+    address: string,
+    extra: { federationAddress?: string } = {}
+  ): Promise<Contact> {
     const trimmedName = name.trim();
     const trimmedAddress = address.trim();
 
@@ -46,19 +53,46 @@ export class ContactService {
       (c) => c.address.toLowerCase() === trimmedAddress.toLowerCase()
     );
     if (existing) {
-      throw new Error(`Contact with address ${trimmedAddress} already exists as "${existing.name}".`);
+      throw new Error(`This address is already saved as "${existing.name}".`);
     }
 
     const newContact: Contact = {
       id: `contact_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       name: trimmedName,
       address: trimmedAddress,
+      federationAddress: extra.federationAddress,
       createdAt: Date.now(),
     };
 
     contacts.push(newContact);
     await LocalPreferencesService.setPreference(STORAGE_KEY, contacts);
     return newContact;
+  }
+
+  /**
+   * Adds a contact from whatever the user gave: a G-address, a typed federation
+   * address (name*domain.com) or a spoken one ("amina star example dot com").
+   */
+  public static async addContactFromInput(name: string, input: string): Promise<Contact> {
+    const raw = input.trim();
+    const spoken = StellarFederationService.normalizeSpoken(raw);
+    if (
+      StellarFederationService.isFederationAddress(raw) ||
+      (!validateStellarAddress(raw.toUpperCase()).isValid &&
+        StellarFederationService.isFederationAddress(spoken))
+    ) {
+      const resolved = await StellarFederationService.resolve(raw);
+      return this.addContact(name, resolved.address, {
+        federationAddress: resolved.federationAddress,
+      });
+    }
+    return this.addContact(name, raw.toUpperCase());
+  }
+
+  /** Returns the saved contact for an address, if any. */
+  public static async findByAddress(address: string): Promise<Contact | undefined> {
+    const contacts = await this.getContacts();
+    return contacts.find((c) => c.address.toUpperCase() === address.trim().toUpperCase());
   }
 
   /**

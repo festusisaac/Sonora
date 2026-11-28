@@ -1,4 +1,5 @@
 import { ExpoSpeechRecognitionModule } from 'expo-speech-recognition';
+import { LanguageService } from '../i18n/language';
 
 /**
  * Speech-To-Text Adapter Interface
@@ -10,7 +11,8 @@ export interface ISpeechToTextAdapter {
   isAvailable(): Promise<boolean>;
   startListening(
     onResult: (phrase: string) => void,
-    onError: (error: Error) => void
+    onError: (error: Error) => void,
+    onEnd?: () => void
   ): Promise<void>;
   stopListening(): Promise<void>;
   getName(): string;
@@ -26,6 +28,7 @@ export interface ISpeechToTextAdapter {
 export class NativeSpeechToTextAdapter implements ISpeechToTextAdapter {
   private listenerSubscription: { remove: () => void } | null = null;
   private errorSubscription: { remove: () => void } | null = null;
+  private endSubscription: { remove: () => void } | null = null;
 
   getName(): string {
     return 'NativeSpeechRecognizer (Android/iOS)';
@@ -43,7 +46,8 @@ export class NativeSpeechToTextAdapter implements ISpeechToTextAdapter {
 
   async startListening(
     onResult: (phrase: string) => void,
-    onError: (error: Error) => void
+    onError: (error: Error) => void,
+    onEnd?: () => void
   ): Promise<void> {
     try {
       const permission =
@@ -81,8 +85,14 @@ export class NativeSpeechToTextAdapter implements ISpeechToTextAdapter {
         }
       );
 
+      // The recognizer can stop on its own (older Android versions end continuous
+      // sessions, the OS reclaims the mic). Report it so standby can restart.
+      this.endSubscription = ExpoSpeechRecognitionModule.addListener('end', () => {
+        onEnd?.();
+      });
+
       ExpoSpeechRecognitionModule.start({
-        lang: 'en-US',
+        lang: LanguageService.speechLocale(),
         interimResults: false,
         maxAlternatives: 1,
         continuous: true,
@@ -114,6 +124,10 @@ export class NativeSpeechToTextAdapter implements ISpeechToTextAdapter {
     if (this.errorSubscription) {
       this.errorSubscription.remove();
       this.errorSubscription = null;
+    }
+    if (this.endSubscription) {
+      this.endSubscription.remove();
+      this.endSubscription = null;
     }
   }
 }
@@ -157,22 +171,31 @@ export class DevSpeechToTextAdapter implements ISpeechToTextAdapter {
   }
 }
 
+let cachedAdapter: ISpeechToTextAdapter | null = null;
+
 /**
- * Resolves the appropriate speech recognition adapter:
- * - If running in a native development build where ExpoSpeechRecognitionModule is linked, returns NativeSpeechToTextAdapter.
- * - Otherwise falls back safely to DevSpeechToTextAdapter.
+ * Resolves the appropriate speech recognition adapter as a stable singleton:
+ * - Prevents duplicate native speech listeners across React re-renders.
+ * - Uses NativeSpeechToTextAdapter when ExpoSpeechRecognitionModule is linked.
+ * - Falls back safely to DevSpeechToTextAdapter otherwise.
  */
 export function getSpeechToTextAdapter(): ISpeechToTextAdapter {
+  if (cachedAdapter) {
+    return cachedAdapter;
+  }
+
   try {
     if (
       typeof ExpoSpeechRecognitionModule !== 'undefined' &&
       ExpoSpeechRecognitionModule &&
       typeof ExpoSpeechRecognitionModule.start === 'function'
     ) {
-      return new NativeSpeechToTextAdapter();
+      cachedAdapter = new NativeSpeechToTextAdapter();
+      return cachedAdapter;
     }
   } catch {
     // Native module not linked in current runtime (e.g., standard Expo Go)
   }
-  return new DevSpeechToTextAdapter();
+  cachedAdapter = new DevSpeechToTextAdapter();
+  return cachedAdapter;
 }

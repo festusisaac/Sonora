@@ -8,13 +8,18 @@ import { BiometricAuthStatus } from '../../types/wallet';
  * (fingerprint, face unlock) and device passcode fallback.
  *
  * ARCHITECTURAL CLARITY:
- * - Biometric authentication is exclusively used as an authorization gate
- *   to access Android Keystore / iOS Keychain secrets.
+ * - Biometric / PIN authentication is the authorization gate for signing and for
+ *   revealing the recovery phrase.
  * - Biometrics DO NOT create cryptographic signatures on the Stellar network.
- * - Stellar transaction signing is performed separately by Ed25519 mathematical
- *   operations using the momentarily retrieved secret key.
+ *
+ * SECURITY INVARIANT:
+ * - If the device has NO screen lock at all (no PIN, pattern, password or biometric),
+ *   authentication FAILS. A spoken word alone must never be enough to move money.
  */
 export class DeviceAuthenticationService {
+  public static readonly NO_SCREEN_LOCK_MESSAGE =
+    'This device has no screen lock. To protect your money, please set up a PIN, pattern, or fingerprint in your phone settings, then try again.';
+
   /**
    * Checks the hardware capabilities and biometric enrollment status on this device.
    */
@@ -56,16 +61,27 @@ export class DeviceAuthenticationService {
   }
 
   /**
+   * Returns true when the device has any screen lock (PIN/pattern/password or biometrics).
+   */
+  public static async hasScreenLock(): Promise<boolean> {
+    try {
+      const level = await LocalAuthentication.getEnrolledLevelAsync();
+      return level !== LocalAuthentication.SecurityLevel.NONE;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Prompts the user to authenticate using biometric sensor or device passcode fallback.
    */
   public static async authenticate(
     promptMessage = 'Authorize wallet access with biometrics or device PIN'
   ): Promise<{ success: boolean; error?: string }> {
     try {
-      const isEnrolled = await LocalAuthentication.isEnrolledAsync();
-      if (!isEnrolled) {
-        // Device does not have biometrics or PIN enrolled; allow pass-through on dev/unsecured devices
-        return { success: true };
+      const hasLock = await this.hasScreenLock();
+      if (!hasLock) {
+        return { success: false, error: this.NO_SCREEN_LOCK_MESSAGE };
       }
 
       const result = await LocalAuthentication.authenticateAsync({
@@ -78,8 +94,12 @@ export class DeviceAuthenticationService {
         return { success: true };
       }
 
-      if (result.error === 'user_cancel' || result.error === 'app_cancel') {
+      if (result.error === 'user_cancel' || result.error === 'app_cancel' || result.error === 'system_cancel') {
         return { success: false, error: 'Authentication cancelled by user.' };
+      }
+
+      if (result.error === 'not_enrolled' || result.error === 'passcode_not_set') {
+        return { success: false, error: this.NO_SCREEN_LOCK_MESSAGE };
       }
 
       return {

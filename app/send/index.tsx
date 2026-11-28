@@ -1,17 +1,7 @@
 import React, { useState } from 'react';
-import {
-  StyleSheet,
-  View,
-  ScrollView,
-  TextInput,
-  Alert,
-} from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { router } from 'expo-router';
+import { Alert, StyleSheet, TextInput, View } from 'react-native';
+import { router, useLocalSearchParams } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
-import { AccessibleButton } from '../../src/components/common/AccessibleButton';
-import { AccessibleText } from '../../src/components/common/AccessibleText';
-import { Card } from '../../src/components/common/Card';
 import { ScreenReaderAnnouncement } from '../../src/components/accessibility/ScreenReaderAnnouncement';
 import { useWallet } from '../../src/hooks/useWallet';
 import { useStellarBalances } from '../../src/hooks/useStellarBalances';
@@ -19,29 +9,69 @@ import { useTransactionPreparation } from '../../src/hooks/useTransactionPrepara
 import { HapticsService } from '../../src/services/device/haptics';
 import { TTSService } from '../../src/services/speech/tts';
 import { ENV } from '../../src/config/env';
-import { AssetIdentifier, MemoType } from '../../src/types/transaction.types';
+import { StellarFederationService } from '../../src/services/stellar/stellarFederationService';
+import { StellarTransactionHistoryService } from '../../src/services/stellar/stellarTransactionHistoryService';
+import { ProactiveGuidance } from '../../src/services/ai/proactiveGuidance';
+import { useAIStore } from '../../src/store/aiStore';
+import { AssetIdentifier, MemoDetails, MemoType } from '../../src/types/transaction.types';
 import { colors } from '../../src/theme/colors';
-import { spacing } from '../../src/theme/spacing';
+
+import { Screen, ScreenHeader, IconSquareButton, SText, SectionLabel, Notice } from '../../src/components/sonora/Primitives';
+import { Button } from '../../src/components/sonora/Button';
 
 export default function SendScreen() {
   const { publicKey } = useWallet();
   const { reserves } = useStellarBalances();
   const { prepareTransaction, isPreparing, prepareError } = useTransactionPreparation();
 
-  const [recipient, setRecipient] = useState<string>('');
-  const [recipientLabel, setRecipientLabel] = useState<string>('');
-  const [selectedAssetCode, setSelectedAssetCode] = useState<'XLM' | 'USDC'>('XLM');
-  const [amount, setAmount] = useState<string>('');
-  const [memoType, setMemoType] = useState<MemoType>('none');
-  const [memoValue, setMemoValue] = useState<string>('');
-  const [announcement, setAnnouncement] = useState<string>('');
+  // Prefill from a scanned QR code (SEP-7). The user still reviews and authorizes everything.
+  // The scanner replaces itself with a fresh /send screen, so initial state is enough.
+  const params = useLocalSearchParams<{
+    recipient?: string;
+    amount?: string;
+    asset?: string;
+    memo?: string;
+    memoType?: string;
+    fromScan?: string;
+    fromContact?: string;
+    label?: string;
+  }>();
+  const scanned = params.fromScan === '1' && params.recipient ? params : null;
+  const fromContact = params.fromContact === '1' && params.recipient ? params : null;
+
+  const [recipient, setRecipient] = useState<string>(scanned?.recipient || fromContact?.recipient || '');
+  const [recipientLabel, setRecipientLabel] = useState<string>(fromContact?.label || '');
+  const [selectedAssetCode, setSelectedAssetCode] = useState<'XLM' | 'USDC'>(
+    scanned?.asset === 'USDC' ? 'USDC' : 'XLM'
+  );
+  const [amount, setAmount] = useState<string>(scanned?.amount || '');
+  const [memoType, setMemoType] = useState<MemoType>(
+    scanned?.memo ? (scanned.memoType === 'id' ? 'id' : 'text') : 'none'
+  );
+  const [memoValue, setMemoValue] = useState<string>(scanned?.memo || '');
+  const [announcement, setAnnouncement] = useState<string>(
+    scanned
+      ? `Details filled in from the QR code.${scanned.amount ? '' : ' Please enter the amount.'} Then double tap Review Payment.`
+      : fromContact
+        ? `Paying ${fromContact.label ?? 'your contact'}. Enter the amount, then double tap Review Payment.`
+        : ''
+  );
+
+  const handleScanQr = async () => {
+    await HapticsService.selection();
+    router.push('/send/scan' as any);
+  };
 
   const handlePasteRecipient = async () => {
     const text = await Clipboard.getStringAsync();
     if (text) {
       setRecipient(text.trim());
       await HapticsService.selection();
-      setAnnouncement(`Pasted address from clipboard: ${text.slice(0, 8)}...`);
+      const pasted = text.trim();
+      const spoken = StellarFederationService.isFederationAddress(pasted)
+        ? pasted
+        : `an address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(pasted)}`;
+      setAnnouncement(`Pasted ${spoken}.`);
     }
   };
 
@@ -52,12 +82,16 @@ export default function SendScreen() {
     }
 
     if (!recipient.trim()) {
-      Alert.alert('Missing Recipient', 'Please enter a valid Stellar recipient address.');
+      const msg = 'Please enter a recipient address, a federation address like name star domain dot com, or scan a QR code.';
+      setAnnouncement(msg);
+      await TTSService.speak(msg);
       return;
     }
 
     if (!amount.trim()) {
-      Alert.alert('Missing Amount', 'Please enter a payment amount.');
+      const msg = 'Please enter a payment amount.';
+      setAnnouncement(msg);
+      await TTSService.speak(msg);
       return;
     }
 
@@ -70,16 +104,52 @@ export default function SendScreen() {
 
     try {
       await HapticsService.impactMedium();
-      await prepareTransaction({
+
+      // Resolve federation addresses (name*domain.com) to a G-address
+      let destination = recipient.trim();
+      let label = recipientLabel.trim() || undefined;
+      let memoDetails: MemoDetails | undefined =
+        memoType !== 'none' && memoValue.trim()
+          ? { type: memoType, value: memoValue.trim() }
+          : undefined;
+      if (StellarFederationService.isFederationAddress(destination)) {
+        setAnnouncement(`Looking up ${destination}...`);
+        const fed = await StellarFederationService.resolve(destination);
+        label = label || fed.federationAddress;
+        destination = fed.address;
+        if (!memoDetails && fed.memo && fed.memoType) {
+          memoDetails = { type: fed.memoType as MemoType, value: fed.memo };
+        }
+      }
+
+      const prepared = await prepareTransaction({
         sourceAddress: publicKey,
-        destinationAddress: recipient.trim(),
+        destinationAddress: destination,
         asset,
         amount: amount.trim(),
-        recipientLabel: recipientLabel.trim() || undefined,
-        memo:
-          memoType !== 'none' && memoValue.trim()
-            ? { type: memoType, value: memoValue.trim() }
-            : undefined,
+        recipientLabel: label,
+        memo: memoDetails,
+      });
+
+      // First-time recipient check (shown and spoken on the confirm screen)
+      let isFirstTimeRecipient: boolean | undefined;
+      try {
+        const page = await StellarTransactionHistoryService.getAccountPaymentHistory(publicKey, {
+          limit: 50,
+        });
+        isFirstTimeRecipient = !page.items.some(
+          (i) => i.direction === 'outgoing' && i.counterparty === destination
+        );
+      } catch {
+        isFirstTimeRecipient = undefined;
+      }
+      useAIStore.getState().setActiveDraft({
+        recipient: destination,
+        recipientName: label,
+        amount: prepared.amount,
+        asset: selectedAssetCode,
+        transactionHash: prepared.transactionHash,
+        isFirstTimeRecipient,
       });
 
       router.push('/send/confirm' as any);
@@ -98,286 +168,173 @@ export default function SendScreen() {
     await TTSService.speak(text);
   };
 
+  const trimmed = (v: string) => (v.includes('.') ? v.replace(/0+$/, '').replace(/\.$/, '') : v);
+
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <ScreenReaderAnnouncement message={announcement} />
-      <ScrollView contentContainerStyle={styles.container}>
-        {/* Header */}
-        <View style={styles.header}>
-          <AccessibleText variant="title" accessibilityRole="header" style={styles.title}>
-            Send Payment
-          </AccessibleText>
-          <AccessibleText variant="subtitle" style={styles.subtitle}>
-            Stellar Testnet Transfer
-          </AccessibleText>
+    <Screen
+      footer={
+        <View style={styles.footer}>
+          <Button
+            label={isPreparing ? 'Checking…' : 'Review payment'}
+            size="large"
+            loading={isPreparing}
+            accessibilityHint="Checks the details and opens the payment review. Nothing is sent yet."
+            onPress={() => void handleReviewPayment()}
+          />
         </View>
+      }
+    >
+      <ScreenReaderAnnouncement message={announcement} />
+      <ScreenHeader
+        title="Send payment."
+        right={<IconSquareButton icon="volume" label="Hear available balance and guidance" strong onPress={() => void handleSpokenSummary()} />}
+      />
 
-        {/* Available Balance Preview */}
-        <Card style={styles.balanceCard}>
-          <AccessibleText variant="label" style={styles.balanceLabel}>
-            AVAILABLE SPENDABLE BALANCE
-          </AccessibleText>
-          <AccessibleText variant="title" style={styles.balanceAmount}>
-            {reserves ? `${reserves.availableXlm} XLM` : '0.00 XLM'}
-          </AccessibleText>
-          {reserves ? (
-            <AccessibleText variant="caption" style={styles.reserveNote}>
-              Total: {reserves.totalXlm} XLM (Account Reserve: {reserves.minimumReserve} XLM)
-            </AccessibleText>
-          ) : null}
-          <AccessibleButton
-            label="Audio Guidance"
-            accessibilityHint="Speaks current available balance and guidance aloud"
-            variant="secondary"
-            onPress={handleSpokenSummary}
-            style={styles.guidanceBtn}
-          />
-        </Card>
+      <View accessible={true} style={styles.balance}>
+        <SectionLabel color={colors.textOnDarkMuted}>AVAILABLE TO SPEND</SectionLabel>
+        <SText size={30} weight="800" color={colors.white}>
+          {reserves ? trimmed(reserves.availableXlm) : '—'} <SText size={18} weight="800" color={colors.yellow}>XLM</SText>
+        </SText>
+      </View>
 
-        {/* Recipient Input */}
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardLabel}>
-            RECIPIENT STELLAR ADDRESS
-          </AccessibleText>
-          <TextInput
-            style={styles.input}
-            value={recipient}
-            onChangeText={setRecipient}
-            placeholder="G..."
-            placeholderTextColor={colors.textMuted}
-            autoCapitalize="none"
-            autoCorrect={false}
-            accessible={true}
-            accessibilityLabel="Recipient address"
-            accessibilityHint="Type or paste 56-character Stellar public address starting with G"
-          />
-
-          <View style={styles.inputActions}>
-            <AccessibleButton
-              label="Paste Address"
-              accessibilityHint="Pastes address from device clipboard"
-              variant="secondary"
-              onPress={handlePasteRecipient}
-              style={styles.actionBtn}
-            />
-          </View>
-
-          <AccessibleText variant="label" style={[styles.cardLabel, { marginTop: spacing.md }]}>
-            CONTACT LABEL (OPTIONAL)
-          </AccessibleText>
-          <TextInput
-            style={styles.input}
-            value={recipientLabel}
-            onChangeText={setRecipientLabel}
-            placeholder="e.g. Musa, Office, Alice"
-            placeholderTextColor={colors.textMuted}
-            accessible={true}
-            accessibilityLabel="Optional contact label"
-            accessibilityHint="Note: contact labels are unverified local labels and do not verify identity"
-          />
-          <AccessibleText variant="caption" style={styles.disclaimerText}>
-            Notice: Valid address format does not verify the identity of the recipient.
-          </AccessibleText>
-        </Card>
-
-        {/* Asset Selector */}
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardLabel}>
-            SELECT ASSET
-          </AccessibleText>
-          <View style={styles.assetSelector}>
-            <AccessibleButton
-              label="XLM (Native)"
-              accessibilityHint="Select native Stellar Lumens"
-              variant={selectedAssetCode === 'XLM' ? 'primary' : 'secondary'}
-              onPress={() => setSelectedAssetCode('XLM')}
-              style={styles.assetBtn}
-            />
-            <AccessibleButton
-              label="USDC (Testnet)"
-              accessibilityHint="Select Testnet USDC asset"
-              variant={selectedAssetCode === 'USDC' ? 'primary' : 'secondary'}
-              onPress={() => setSelectedAssetCode('USDC')}
-              style={styles.assetBtn}
-            />
-          </View>
-        </Card>
-
-        {/* Amount Input */}
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardLabel}>
-            AMOUNT ({selectedAssetCode})
-          </AccessibleText>
-          <TextInput
-            style={styles.input}
-            value={amount}
-            onChangeText={setAmount}
-            placeholder="0.00"
-            placeholderTextColor={colors.textMuted}
-            keyboardType="decimal-pad"
-            accessible={true}
-            accessibilityLabel="Payment amount"
-            accessibilityHint={`Enter amount in ${selectedAssetCode}. Maximum 7 decimal places.`}
-          />
-        </Card>
-
-        {/* Memo Input */}
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardLabel}>
-            MEMO TYPE
-          </AccessibleText>
-          <View style={styles.memoTypeRow}>
-            {(['none', 'text', 'id'] as MemoType[]).map((t) => (
-              <AccessibleButton
-                key={t}
-                label={t.toUpperCase()}
-                accessibilityHint={`Select memo type ${t}`}
-                variant={memoType === t ? 'primary' : 'secondary'}
-                onPress={() => setMemoType(t)}
-                style={styles.memoTypeBtn}
-              />
-            ))}
-          </View>
-
-          {memoType !== 'none' && (
-            <TextInput
-              style={[styles.input, { marginTop: spacing.md }]}
-              value={memoValue}
-              onChangeText={setMemoValue}
-              placeholder={memoType === 'text' ? 'Max 28 bytes UTF-8 text' : '64-bit integer ID'}
-              placeholderTextColor={colors.textMuted}
-              accessible={true}
-              accessibilityLabel={`${memoType.toUpperCase()} memo value`}
-            />
-          )}
-        </Card>
-
-        {/* Error Feedback */}
-        {prepareError ? (
-          <AccessibleText
-            variant="caption"
-            style={styles.errorText}
-            accessibilityLiveRegion="assertive"
-          >
-            {prepareError}
-          </AccessibleText>
-        ) : null}
-
-        {/* Review Action */}
-        <AccessibleButton
-          label={isPreparing ? 'Validating Payment...' : 'Review Payment Details'}
-          accessibilityHint="Proceeds to explicit transaction review screen"
-          variant="primary"
-          onPress={handleReviewPayment}
-          disabled={isPreparing || !recipient.trim() || !amount.trim()}
-          style={styles.reviewButton}
+      {/* Recipient */}
+      <View style={styles.card}>
+        <SText size={14} weight="600">
+          To
+        </SText>
+        <TextInput
+          style={[styles.input, styles.mono]}
+          value={recipient}
+          onChangeText={setRecipient}
+          placeholder="G… or name*domain.com"
+          placeholderTextColor={colors.secondary}
+          autoCapitalize="none"
+          autoCorrect={false}
+          accessibilityLabel="Recipient address"
+          accessibilityHint="A Stellar address starting with G, or a federation address like name star domain dot com"
         />
-      </ScrollView>
-    </SafeAreaView>
+        <View style={styles.row10}>
+          <Button label="Scan QR" icon="scan" variant="secondary" size="compact" onPress={() => void handleScanQr()} style={styles.flex} />
+          <Button label="Paste" icon="copy" variant="secondary" size="compact" onPress={() => void handlePasteRecipient()} style={styles.flex} />
+        </View>
+        <SText size={14} weight="600">
+          Name (optional)
+        </SText>
+        <TextInput
+          style={styles.input}
+          value={recipientLabel}
+          onChangeText={setRecipientLabel}
+          placeholder="e.g. Amina"
+          placeholderTextColor={colors.secondary}
+          accessibilityLabel="Recipient name, optional"
+          accessibilityHint="A label for your own reference. It does not prove who owns the address."
+        />
+      </View>
+
+      {/* Asset + amount */}
+      <View style={styles.card}>
+        <SText size={14} weight="600">
+          Asset
+        </SText>
+        <View accessibilityRole="radiogroup" accessibilityLabel="Asset" style={styles.row10}>
+          {(['XLM', 'USDC'] as const).map((code) => (
+            <Button
+              key={code}
+              label={code}
+              variant={selectedAssetCode === code ? 'dark' : 'secondary'}
+              size="compact"
+              accessibilityLabel={`${code}${selectedAssetCode === code ? ', selected' : ''}`}
+              onPress={() => setSelectedAssetCode(code)}
+              style={styles.flex}
+            />
+          ))}
+        </View>
+        <SText size={14} weight="600">
+          Amount ({selectedAssetCode})
+        </SText>
+        <TextInput
+          style={[styles.input, styles.amountInput]}
+          value={amount}
+          onChangeText={setAmount}
+          keyboardType="decimal-pad"
+          placeholder="0"
+          placeholderTextColor={colors.secondary}
+          accessibilityLabel={`Amount in ${selectedAssetCode}`}
+          accessibilityHint="Up to 7 decimal places"
+        />
+      </View>
+
+      {/* Memo */}
+      <View style={styles.card}>
+        <SText size={14} weight="600">
+          Memo
+        </SText>
+        <View accessibilityRole="radiogroup" accessibilityLabel="Memo type" style={styles.row8}>
+          {(['none', 'text', 'id'] as MemoType[]).map((t) => (
+            <Button
+              key={t}
+              label={t === 'none' ? 'None' : t === 'text' ? 'Text' : 'ID'}
+              variant={memoType === t ? 'dark' : 'secondary'}
+              size="compact"
+              onPress={() => setMemoType(t)}
+              style={styles.flex}
+            />
+          ))}
+        </View>
+        {memoType !== 'none' ? (
+          <TextInput
+            style={styles.input}
+            value={memoValue}
+            onChangeText={setMemoValue}
+            placeholder={memoType === 'text' ? 'Up to 28 characters' : 'Number only'}
+            placeholderTextColor={colors.secondary}
+            keyboardType={memoType === 'id' ? 'number-pad' : 'default'}
+            accessibilityLabel={memoType === 'text' ? 'Text memo' : 'ID memo'}
+          />
+        ) : null}
+        <SText size={13} color={colors.secondary}>
+          Exchanges often require a memo. Check with the person you are paying.
+        </SText>
+      </View>
+
+      {prepareError ? (
+        <Notice kind="danger" icon="alert" title="Nothing was sent.">
+          {prepareError}
+        </Notice>
+      ) : null}
+
+      <Notice kind="warning" icon="alert">
+        A valid address doesn&apos;t prove who owns it. Payments can&apos;t be reversed.
+      </Notice>
+    </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: colors.milky,
-  },
-  container: {
-    padding: spacing.md,
-    paddingBottom: spacing.xxl,
-  },
-  header: {
-    marginBottom: spacing.md,
-  },
-  title: {
-    fontSize: 26,
-    color: colors.black,
-    fontWeight: '800',
-  },
-  subtitle: {
-    color: colors.secondary,
-    marginTop: spacing.xs,
-  },
-  balanceCard: {
-    marginBottom: spacing.md,
-    backgroundColor: colors.white,
-    borderWidth: 1.5,
-    borderColor: colors.border,
-  },
-  balanceLabel: {
-    color: colors.secondary,
-    fontWeight: '700',
-    marginBottom: spacing.xs,
-  },
-  balanceAmount: {
-    fontSize: 28,
-    color: colors.black,
-    fontWeight: '800',
-  },
-  reserveNote: {
-    color: colors.secondary,
-    marginTop: spacing.xs,
-  },
-  guidanceBtn: {
-    marginTop: spacing.md,
-    alignSelf: 'flex-start',
-  },
+  flex: { flex: 1 },
+  footer: { paddingHorizontal: 20, paddingBottom: 16, paddingTop: 8 },
+  row10: { flexDirection: 'row', gap: 10 },
+  row8: { flexDirection: 'row', gap: 8 },
+  balance: { backgroundColor: colors.black, borderRadius: 20, padding: 16, gap: 4 },
   card: {
-    marginBottom: spacing.md,
+    gap: 10,
+    padding: 16,
+    borderRadius: 20,
     backgroundColor: colors.white,
     borderWidth: 1.5,
     borderColor: colors.border,
-  },
-  cardLabel: {
-    color: colors.black,
-    fontWeight: '700',
-    marginBottom: spacing.xs,
   },
   input: {
-    backgroundColor: colors.milky,
-    borderColor: colors.border,
-    borderWidth: 1.5,
-    borderRadius: 12,
-    padding: spacing.md,
-    color: colors.black,
+    minHeight: 52,
+    borderRadius: 16,
+    borderWidth: 2,
+    borderColor: colors.black,
+    backgroundColor: colors.white,
+    paddingHorizontal: 14,
     fontSize: 16,
-    minHeight: 48,
+    color: colors.black,
+    fontFamily: 'Inter_400Regular',
   },
-  inputActions: {
-    marginTop: spacing.sm,
-    flexDirection: 'row',
-  },
-  actionBtn: {
-    alignSelf: 'flex-start',
-  },
-  disclaimerText: {
-    color: colors.warning,
-    marginTop: spacing.xs,
-  },
-  assetSelector: {
-    flexDirection: 'row',
-    gap: spacing.md,
-  },
-  assetBtn: {
-    flex: 1,
-    minHeight: 48,
-  },
-  memoTypeRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  memoTypeBtn: {
-    flex: 1,
-    minHeight: 48,
-  },
-  errorText: {
-    color: colors.danger,
-    marginBottom: spacing.md,
-    textAlign: 'center',
-    fontWeight: 'bold',
-  },
-  reviewButton: {
-    marginTop: spacing.md,
-    width: '100%',
-  },
+  mono: { fontFamily: 'monospace' },
+  amountInput: { minHeight: 64, fontSize: 28, fontFamily: 'Inter_800ExtraBold' },
 });

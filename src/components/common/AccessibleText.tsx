@@ -1,7 +1,9 @@
 import React from 'react';
 import { Text, TextProps, StyleSheet } from 'react-native';
 import { colors } from '../../theme/colors';
-import { typography } from '../../theme/typography';
+import { typography, interFor } from '../../theme/typography';
+import { useAppTheme } from '../../providers/ThemeProvider';
+import { highContrastTextOverride } from '../../theme/highContrast';
 
 export interface AccessibleTextProps extends TextProps {
   variant?: 'title' | 'subtitle' | 'body' | 'caption' | 'label';
@@ -18,6 +20,7 @@ export const AccessibleText: React.FC<AccessibleTextProps> = ({
   style,
   ...props
 }) => {
+  const { highContrast } = useAppTheme();
   const getVariantStyle = () => {
     switch (variant) {
       case 'title':
@@ -38,7 +41,13 @@ export const AccessibleText: React.FC<AccessibleTextProps> = ({
     <Text
       accessible={true}
       maxFontSizeMultiplier={2.5}
-      style={[styles.base, getVariantStyle(), style]}
+      style={[
+        styles.base,
+        getVariantStyle(),
+        style,
+        highContrastTextOverride(highContrast, [styles.base, getVariantStyle(), style]),
+        interFor(StyleSheet.flatten([styles.base, getVariantStyle(), style])),
+      ]}
       {...props}
     >
       {children}

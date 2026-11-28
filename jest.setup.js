@@ -3,7 +3,10 @@ import './src/config/polyfills';
 
 // Mock expo-speech
 jest.mock('expo-speech', () => ({
-  speak: jest.fn(),
+  // Simulate the native engine finishing the utterance so awaited speech resolves
+  speak: jest.fn((_text, opts) => {
+    if (opts && typeof opts.onDone === 'function') opts.onDone();
+  }),
   stop: jest.fn(),
   isSpeakingAsync: jest.fn().mockResolvedValue(false),
   getAvailableVoicesAsync: jest.fn().mockResolvedValue([]),
@@ -67,10 +70,37 @@ jest.mock('expo-secure-store', () => ({
   AFTER_FIRST_UNLOCK: 'AFTER_FIRST_UNLOCK',
 }));
 
+// Mock expo-sqlite key-value store (in-memory for tests)
+jest.mock('expo-sqlite/kv-store', () => {
+  const store = new Map();
+  const api = {
+    getItemAsync: jest.fn(async (k) => (store.has(k) ? store.get(k) : null)),
+    setItemAsync: jest.fn(async (k, v) => {
+      store.set(k, v);
+    }),
+    removeItemAsync: jest.fn(async (k) => store.delete(k)),
+  };
+  return { __esModule: true, default: api, Storage: api };
+});
+
+// Mock expo-network
+jest.mock('expo-network', () => ({
+  getNetworkStateAsync: jest.fn().mockResolvedValue({ isConnected: true, isInternetReachable: true }),
+  addNetworkStateListener: jest.fn().mockReturnValue({ remove: jest.fn() }),
+}));
+
+// Mock expo-camera (QR scanning screen)
+jest.mock('expo-camera', () => ({
+  CameraView: 'CameraView',
+  useCameraPermissions: jest.fn().mockReturnValue([{ granted: true }, jest.fn()]),
+}));
+
 // Mock expo-local-authentication
 jest.mock('expo-local-authentication', () => ({
   hasHardwareAsync: jest.fn().mockResolvedValue(true),
   isEnrolledAsync: jest.fn().mockResolvedValue(true),
+  getEnrolledLevelAsync: jest.fn().mockResolvedValue(3),
+  SecurityLevel: { NONE: 0, SECRET: 1, BIOMETRIC_WEAK: 2, BIOMETRIC_STRONG: 3 },
   supportedAuthenticationTypesAsync: jest.fn().mockResolvedValue([1, 2]),
   authenticateAsync: jest.fn().mockResolvedValue({ success: true }),
   AuthenticationType: {

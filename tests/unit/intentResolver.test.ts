@@ -63,10 +63,21 @@ describe('Intent Resolver & Entity Extractor', () => {
     });
 
     test('resolves choice confirmations and options', () => {
-      expect(IntentResolver.resolve('yes').intent).toBe('confirm_choice');
-      expect(IntentResolver.resolve('confirm').intent).toBe('confirm_choice');
-      expect(IntentResolver.resolve('proceed').intent).toBe('confirm_choice');
-      expect(IntentResolver.resolve('send am').intent).toBe('confirm_choice');
+      // Generic agreement is an affirmation only: it can never authorize a payment
+      expect(IntentResolver.resolve('yes').intent).toBe('affirm');
+      expect(IntentResolver.resolve('proceed').intent).toBe('affirm');
+      expect(IntentResolver.resolve('send am').intent).toBe('affirm');
+      expect(IntentResolver.resolve('continue').intent).toBe('affirm');
+
+      // Deliberate authorization phrases
+      expect(IntentResolver.resolve('confirm').intent).toBe('confirm_payment');
+      expect(IntentResolver.resolve('Confirm payment').intent).toBe('confirm_payment');
+      expect(IntentResolver.resolve('yes, confirm the payment').intent).toBe('confirm_payment');
+      expect(IntentResolver.resolve('authorize payment').intent).toBe('confirm_payment');
+
+      // Option picks are choices, not payment confirmations
+      expect(IntentResolver.resolve('first').intent).toBe('confirm_choice');
+      expect(IntentResolver.resolve('1').intent).toBe('confirm_choice');
 
       const opt1 = IntentResolver.resolve('option 1');
       expect(opt1.intent).toBe('confirm_choice');

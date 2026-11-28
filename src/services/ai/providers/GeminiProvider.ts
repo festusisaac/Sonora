@@ -1,4 +1,4 @@
-import Constants from 'expo-constants';
+import { ENV } from '../../../config/env';
 import { AIProvider } from './AIProvider';
 import { MockAIProvider } from './MockAIProvider';
 import {
@@ -8,20 +8,6 @@ import {
   AIToolCall,
   AIProviderConfig,
 } from '../aiTypes';
-
-function resolveDefaultGatewayUrl(): string {
-  try {
-    const hostUri = Constants.expoConfig?.hostUri;
-    if (hostUri) {
-      const ip = hostUri.split(':')[0];
-      return `http://${ip}:3001`;
-    }
-  } catch {
-    // ignore
-  }
-  // Default to developer's local network Wi-Fi IP so physical Android APKs can reach the gateway
-  return 'http://192.168.1.104:3001';
-}
 
 /**
  * Google Gemini Provider via SONORA AI Gateway
@@ -43,9 +29,9 @@ export class GeminiProvider implements AIProvider {
     this.gatewayUrl = (
       config.gatewayUrl ||
       config.baseUrl ||
-      resolveDefaultGatewayUrl()
+      ENV.aiGatewayUrl
     ).replace(/\/+$/, '');
-    this.gatewayAuthToken = config.gatewayAuthToken || 'sonora_dev_secret_auth_token_replace_in_prod';
+    this.gatewayAuthToken = config.gatewayAuthToken || ENV.aiGatewayToken;
     this.timeoutMs = config.timeoutMs || 15000;
     this.fallbackProvider = new MockAIProvider();
   }
@@ -67,11 +53,14 @@ export class GeminiProvider implements AIProvider {
       return this.fallbackProvider.generateResponse(messages, tools, context);
     }
 
-    const payloadMessages = messages.map((m) => ({
-      role: m.role,
-      content: m.content,
-      toolCallId: m.toolCallId,
-    }));
+    const payloadMessages = messages
+      .filter((m) => m.role !== 'system')
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+        toolCallId: m.toolCallId,
+        name: m.toolName,
+      }));
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -94,7 +83,8 @@ export class GeminiProvider implements AIProvider {
 
       if (!response.ok) {
         // Fall back gracefully to conversational handler
-        return this.fallbackProvider.generateResponse(messages, tools, context);
+        const fallback = await this.fallbackProvider.generateResponse(messages, tools, context);
+        return { ...fallback, isOfflineFallback: true };
       }
 
       const data = (await response.json()) as {
@@ -112,7 +102,8 @@ export class GeminiProvider implements AIProvider {
       };
     } catch {
       // If gateway is offline, unreachable on LAN, or times out, seamlessly fall back
-      return this.fallbackProvider.generateResponse(messages, tools, context);
+      const fallback = await this.fallbackProvider.generateResponse(messages, tools, context);
+      return { ...fallback, isOfflineFallback: true };
     } finally {
       clearTimeout(timeoutId);
     }

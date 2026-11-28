@@ -106,6 +106,54 @@ export class StellarTransactionHistoryService {
         return { items: [] };
       }
 
+      // Direct fetch fallback if Horizon SDK client hits a React Native transport quirk
+      try {
+        const cursorPart = options.cursor ? `&cursor=${encodeURIComponent(options.cursor)}` : '';
+        const res = await fetch(
+          `${StellarNetworkConfig.HORIZON_URL}/accounts/${encodeURIComponent(publicKey)}/payments?order=${order}&limit=${limit}${cursorPart}`
+        );
+        if (res.status === 404) {
+          return { items: [] };
+        }
+        if (res.ok) {
+          const json = (await res.json()) as { _embedded?: { records?: any[] } };
+          const records = json._embedded?.records || [];
+          const items: TransactionHistoryItem[] = [];
+          for (const anyOp of records) {
+            if (anyOp.type === 'payment') {
+              const isOutgoing = anyOp.from === publicKey;
+              const isNative = anyOp.asset_type === 'native';
+              items.push({
+                id: anyOp.id,
+                type: 'payment',
+                direction: isOutgoing ? 'outgoing' : 'incoming',
+                counterparty: isOutgoing ? anyOp.to : anyOp.from,
+                assetCode: isNative ? 'XLM' : anyOp.asset_code || 'UNKNOWN',
+                assetIssuer: isNative ? undefined : anyOp.asset_issuer,
+                amount: anyOp.amount,
+                transactionHash: anyOp.transaction_hash,
+                createdAt: anyOp.created_at,
+              });
+            } else if (anyOp.type === 'create_account') {
+              const isOutgoing = anyOp.funder === publicKey;
+              items.push({
+                id: anyOp.id,
+                type: 'create_account',
+                direction: isOutgoing ? 'outgoing' : 'incoming',
+                counterparty: isOutgoing ? anyOp.account : anyOp.funder,
+                assetCode: 'XLM',
+                amount: anyOp.starting_balance,
+                transactionHash: anyOp.transaction_hash,
+                createdAt: anyOp.created_at,
+              });
+            }
+          }
+          return { items };
+        }
+      } catch {
+        // Ignore fallback error
+      }
+
       const msg =
         err instanceof Error ? err.message : 'Failed to retrieve transaction history.';
       throw new Error(msg);

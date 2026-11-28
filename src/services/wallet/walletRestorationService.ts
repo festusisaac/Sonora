@@ -1,6 +1,7 @@
 import { MnemonicService } from './mnemonicService';
 import { WalletDerivationService } from './walletDerivationService';
 import { WalletKeyStorage } from '../security/walletKeyStorage';
+import { WalletExistsError, WalletCreationOptions } from './walletCreationService';
 
 export interface WalletRestorationResult {
   publicKey: string;
@@ -19,7 +20,8 @@ export class WalletRestorationService {
    */
   public static async restoreFromMnemonic(
     mnemonicInput: string,
-    passphrase = ''
+    passphrase = '',
+    options: WalletCreationOptions = {}
   ): Promise<WalletRestorationResult> {
     const normalized = MnemonicService.normalizeMnemonic(mnemonicInput);
 
@@ -32,7 +34,15 @@ export class WalletRestorationService {
     // 2. Derive Primary Account (m/44'/148'/0')
     const derived = WalletDerivationService.deriveKeypair(normalized, 0, passphrase);
 
-    // 3. Save to hardware-backed Keystore (marked as backed up since user already has the phrase)
+    // 3. Never silently overwrite a different existing wallet
+    if (!options.replaceExisting) {
+      const existing = await WalletKeyStorage.getPublicKey();
+      if (existing && existing !== derived.publicKey) {
+        throw new WalletExistsError();
+      }
+    }
+
+    // 4. Save to hardware-backed Keystore (marked as backed up since user already has the phrase)
     await WalletKeyStorage.saveWallet({
       mnemonic: normalized,
       secretKey: derived.secretKey,

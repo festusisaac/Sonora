@@ -13,7 +13,7 @@ import { ToolDefinition } from './aiTypes';
 export const WALLET_TOOLS: ToolDefinition[] = [
   {
     name: 'createWallet',
-    description: 'Create and register a brand new non-custodial Stellar wallet on the Stellar Testnet and fund it with 10,000 test XLM.',
+    description: 'Create a brand new non-custodial Stellar Testnet wallet and fund it with 10,000 test XLM. ONLY when the user has no wallet; the app refuses if a wallet already exists.',
     parameters: {
       type: 'object',
       properties: {},
@@ -82,7 +82,7 @@ export const WALLET_TOOLS: ToolDefinition[] = [
         },
         address: {
           type: 'string',
-          description: 'Valid Stellar G-address.',
+          description: 'Stellar G-address or federation address (name*domain.com).',
         },
       },
       required: ['name', 'address'],
@@ -96,7 +96,7 @@ export const WALLET_TOOLS: ToolDefinition[] = [
       properties: {
         recipient: {
           type: 'string',
-          description: 'Stellar G-address or verified contact name.',
+          description: 'Stellar G-address, federation address (name*domain.com), or verified contact name.',
         },
         amount: {
           type: 'string',
@@ -216,7 +216,7 @@ export const WALLET_TOOLS: ToolDefinition[] = [
       properties: {
         key: {
           type: 'string',
-          description: 'Preference key (e.g. "speechRate", "highContrast").',
+          description: 'Preference key. Only "speechRate" (0.5-2.0), "highContrast" (true/false) or "language" ("en" or "pcm" for Nigerian Pidgin) are allowed.',
         },
         value: {
           type: 'string',
@@ -264,6 +264,57 @@ export const WALLET_TOOLS: ToolDefinition[] = [
   {
     name: 'getSecurityStatus',
     description: 'Check biometric availability, device security, and wallet encryption status.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'navigateToScreen',
+    description: 'Navigate the app UI to a specific screen when the user asks to open or view a page (e.g., wallet, receive, send, contacts, settings, history, backup-verify, create-wallet, scan, enable-usdc, home).',
+    parameters: {
+      type: 'object',
+      properties: {
+        screen: {
+          type: 'string',
+          description: 'Target screen key: "wallet", "receive", "send", "contacts", "settings", "history", "create-wallet", "backup-verify", "restore", "scan" (QR code scanner), "enable-usdc" (add USDC trustline), "cash-out" (withdraw to a bank account), or "home".',
+        },
+      },
+      required: ['screen'],
+    },
+  },
+  {
+    name: 'saveRecentContact',
+    description:
+      'Save the person who most recently paid the user (which = "sender") or who the user most recently paid (which = "recipient") as a named contact, so the user never has to dictate an address.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Name to save the contact under.',
+        },
+        which: {
+          type: 'string',
+          description: '"sender" (last incoming payment) or "recipient" (last outgoing payment). Defaults to sender.',
+          enum: ['sender', 'recipient'],
+        },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'shareReceipt',
+    description:
+      'Prepare a plain-text receipt of the most recent payment and open the phone share menu (WhatsApp, SMS, email) so the user can send proof of payment.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'readRecoveryPhrase',
+    description: 'Starts the private voice-paced audio readout of the 24 recovery words when on the recovery phrase screen (gated by device authentication).',
     parameters: {
       type: 'object',
       properties: {},

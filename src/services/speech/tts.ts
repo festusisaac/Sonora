@@ -1,56 +1,128 @@
-import { createAudioPlayer, AudioPlayer } from 'expo-audio';
+import { createAudioPlayer, AudioPlayer, AudioStatus } from 'expo-audio';
 import * as Speech from 'expo-speech';
-import Constants from 'expo-constants';
+import { ENV } from '../../config/env';
+import { ScreenReaderService } from '../accessibility/screenReader';
+import { LanguageService } from '../i18n/language';
 
 export interface TTSOptions {
   language?: string;
   pitch?: number;
+  /** Speed multiplier: 1.0 = normal, 0.8 = slower, 1.2 = faster. */
   rate?: number;
   voice?: string;
   onDone?: () => void;
   onError?: (error: Error) => void;
 }
 
-function resolveDefaultGatewayUrl(): string {
-  try {
-    const hostUri = Constants.expoConfig?.hostUri;
-    if (hostUri) {
-      const ip = hostUri.split(':')[0];
-      return `http://${ip}:3001`;
-    }
-  } catch {
-    // ignore
-  }
-  // Default to developer's local network Wi-Fi IP so physical Android APKs can reach the gateway
-  return 'http://192.168.1.104:3001';
+export type SpeechEndReason = 'completed' | 'stopped' | 'error';
+
+export interface SpeechListener {
+  onStart?: () => void;
+  onEnd?: (reason: SpeechEndReason) => void;
+}
+
+interface PendingSpeech {
+  gen: number;
+  finish: (reason: SpeechEndReason | 'superseded') => void;
 }
 
 /**
  * Spoken voice feedback service for SONORA
  *
- * Tier 1: ElevenLabs Neural Audio via SONORA AI Gateway (ultra-lifelike, warm, human tone)
- * Tier 2: On-device Enhanced Android Speech (zero network dependency, instant fail-safe)
+ * Tier 0: Screen reader active -> speak through TalkBack/VoiceOver (single voice).
+ * Tier 1: ElevenLabs Neural Audio via SONORA AI Gateway.
+ * Tier 2: On-device speech (zero network dependency, instant fail-safe).
  *
- * INVARIANT: Blind users must NEVER be stranded in silence.
- * If network, ElevenLabs credits, or gateway fail, native TTS triggers immediately.
+ * INVARIANTS:
+ * - Blind users must NEVER be stranded in silence. If the ElevenLabs stream fails to
+ *   load, errors, or stalls, device speech takes over immediately.
+ * - Only one voice at a time (generation counter).
+ * - `speak()` resolves only when the speech has actually finished (or was stopped),
+ *   so callers and the microphone loop always know when SONORA is talking.
+ * - Every speech start/end is broadcast to listeners so the microphone can pause
+ *   and never transcribe SONORA's own voice.
  */
 export class TTSService {
-  private static defaultLanguage = 'en-US';
-  private static defaultRate = 0.92; // Slightly relaxed rate sounds significantly less robotic
-  private static defaultPitch = 0.98; // Warmer, more human frequency
+  /** Base device rate. Slightly relaxed sounds significantly less robotic. */
+  private static readonly BASE_DEVICE_RATE = 0.92;
+  private static defaultPitch = 0.98;
+  /** User speed multiplier (1.0 = normal). */
+  private static speedMultiplier = 1.0;
   private static cachedVoiceIdentifier: string | null = null;
+  private static cachedVoiceLocale: string | null = null;
   private static isDiscoveringVoice = false;
 
   private static currentPlayer: AudioPlayer | null = null;
-  private static gatewayToken = 'sonora_dev_secret_auth_token_replace_in_prod';
   private static isGatewayTTSAvailable: boolean | null = null;
   private static lastHealthCheck = 0;
+  private static readonly ELEVENLABS_LOAD_TIMEOUT_MS = 5000;
+
+  private static speakGeneration = 0;
+  private static pending: PendingSpeech | null = null;
+  private static listeners = new Set<SpeechListener>();
+
+  private static lastScreenReaderAnnouncement: { text: string; at: number } | null = null;
+
+  /**
+   * Updates the speech speed multiplier across all screens (1.0 = normal).
+   */
+  public static setDefaultRate(rate: number): void {
+    if (!Number.isNaN(rate) && rate >= 0.5 && rate <= 2.0) {
+      this.speedMultiplier = rate;
+    }
+  }
+
+  public static getSpeedMultiplier(): number {
+    return this.speedMultiplier;
+  }
+
+  public static addListener(listener: SpeechListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** True while SONORA is speaking (or preparing to speak). */
+  public static isActive(): boolean {
+    return this.pending !== null;
+  }
+
+  /**
+   * True if the given text was just announced via the screen reader (used to avoid
+   * announcing the same message twice).
+   */
+  public static wasRecentlyAnnounced(text: string, withinMs = 3000): boolean {
+    const last = this.lastScreenReaderAnnouncement;
+    return Boolean(last && last.text === text && Date.now() - last.at < withinMs);
+  }
+
+  private static emitStart(): void {
+    this.listeners.forEach((l) => {
+      try {
+        l.onStart?.();
+      } catch {
+        // ignore
+      }
+    });
+  }
+
+  private static emitEnd(reason: SpeechEndReason): void {
+    this.listeners.forEach((l) => {
+      try {
+        l.onEnd?.(reason);
+      } catch {
+        // ignore
+      }
+    });
+  }
 
   /**
    * Discovers the most natural, highest-quality voice installed on the device.
    */
   public static async getBestVoice(): Promise<string | null> {
-    if (this.cachedVoiceIdentifier) {
+    const locale = LanguageService.speechLocale().toLowerCase();
+    if (this.cachedVoiceIdentifier && this.cachedVoiceLocale === locale) {
       return this.cachedVoiceIdentifier;
     }
     if (this.isDiscoveringVoice) return null;
@@ -60,8 +132,13 @@ export class TTSService {
       const voices = await Speech.getAvailableVoicesAsync();
       if (!voices || voices.length === 0) return null;
 
-      // Prefer English Enhanced or Network Neural voice models
+      // Pidgin: prefer a Nigerian English voice when the phone has one
+      const localeVoice =
+        locale !== 'en-us'
+          ? voices.find((v) => v.language?.toLowerCase().replace('_', '-').startsWith(locale))
+          : undefined;
       const naturalVoice =
+        localeVoice ||
         voices.find(
           (v) =>
             v.language?.toLowerCase().startsWith('en') &&
@@ -76,6 +153,7 @@ export class TTSService {
 
       if (naturalVoice?.identifier) {
         this.cachedVoiceIdentifier = naturalVoice.identifier;
+        this.cachedVoiceLocale = locale;
         return naturalVoice.identifier;
       }
     } catch {
@@ -91,17 +169,14 @@ export class TTSService {
    */
   private static async checkGatewayTTSAvailability(): Promise<boolean> {
     const now = Date.now();
-    // Cache availability check for 30 seconds
     if (this.isGatewayTTSAvailable !== null && now - this.lastHealthCheck < 30000) {
       return this.isGatewayTTSAvailable;
     }
 
     try {
-      const gatewayUrl = resolveDefaultGatewayUrl();
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1200);
-
-      const res = await fetch(`${gatewayUrl}/v1/tts/status`, {
+      const res = await fetch(`${ENV.aiGatewayUrl}/v1/tts/status`, {
         signal: controller.signal,
       });
       clearTimeout(timeoutId);
@@ -120,111 +195,241 @@ export class TTSService {
     return this.isGatewayTTSAvailable;
   }
 
-  /**
-   * Speak a phrase to the user.
-   * Attempts ElevenLabs via AI Gateway first, falls back seamlessly to device TTS.
-   */
-  public static async speak(text: string, options?: TTSOptions): Promise<void> {
-    try {
-      // Always stop previous audio first
-      await this.stop();
+  /** Rough spoken duration estimate used for screen-reader announcements and safety timers. */
+  private static estimateDurationMs(text: string, speed: number): number {
+    const words = text.trim().split(/\s+/).filter(Boolean).length;
+    const wordsPerSecond = 2.6 * Math.max(0.5, speed);
+    return Math.round((words / wordsPerSecond) * 1000) + 600;
+  }
 
-      // Check if Gateway + ElevenLabs is ready
+  /**
+   * Speak a phrase to the user. Resolves when speech has finished or was stopped.
+   */
+  public static async speak(text: string, options: TTSOptions = {}): Promise<void> {
+    const gen = ++this.speakGeneration;
+
+    // Supersede any in-flight speech (only one voice at a time)
+    const previous = this.pending;
+    this.pending = null;
+    previous?.finish('superseded');
+    await this.stopAudio();
+
+    if (gen !== this.speakGeneration) return;
+    if (!text || !text.trim()) return;
+
+    const speed = options.rate && options.rate > 0 ? options.rate : this.speedMultiplier;
+
+    return new Promise<void>((resolve) => {
+      let finished = false;
+      let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (reason: SpeechEndReason | 'superseded') => {
+        if (finished) return;
+        finished = true;
+        if (safetyTimer) clearTimeout(safetyTimer);
+        if (this.pending?.gen === gen) this.pending = null;
+        if (reason === 'completed') options.onDone?.();
+        if (reason !== 'superseded') this.emitEnd(reason);
+        resolve();
+      };
+
+      this.pending = { gen, finish };
+      this.emitStart();
+
+      // Safety net: never leave the app "speaking" forever if a native callback is lost.
+      const safetyMs =
+        this.estimateDurationMs(text, speed) * 2 + this.ELEVENLABS_LOAD_TIMEOUT_MS + 3000;
+      safetyTimer = setTimeout(() => finish('completed'), safetyMs);
+
+      void this.runSpeech(text, options, speed, gen, finish);
+    });
+  }
+
+  private static async runSpeech(
+    text: string,
+    options: TTSOptions,
+    speed: number,
+    gen: number,
+    finish: (reason: SpeechEndReason) => void
+  ): Promise<void> {
+    // Tier 0: screen reader is active -> one voice only (the user's TalkBack voice)
+    if (ScreenReaderService.isEnabled()) {
+      this.lastScreenReaderAnnouncement = { text, at: Date.now() };
+      ScreenReaderService.announce(text);
+      setTimeout(() => {
+        if (gen === this.speakGeneration) finish('completed');
+      }, this.estimateDurationMs(text, 1.0));
+      return;
+    }
+
+    try {
       const canUseGateway = await this.checkGatewayTTSAvailability();
+      if (gen !== this.speakGeneration) return;
+
       if (canUseGateway) {
-        const playedViaElevenLabs = await this.playElevenLabsAudio(text, options);
-        if (playedViaElevenLabs) {
-          return;
-        }
+        const played = await this.playElevenLabsAudio(text, speed, gen, finish);
+        if (played || gen !== this.speakGeneration) return;
       }
     } catch {
-      // Silence warning, proceed to Tier 2 fallback immediately
+      if (gen !== this.speakGeneration) return;
     }
 
-    // Tier 2: Instant native device TTS fallback
-    this.speakWithDeviceTTS(text, options);
+    // Tier 2: device speech fallback
+    await this.speakWithDeviceTTS(text, options, speed, gen, finish);
   }
 
   /**
-   * Streams and plays ElevenLabs synthesized audio from the gateway
+   * Plays ElevenLabs audio from the gateway. Resolves `true` only once the audio has
+   * actually loaded and started; resolves `false` on error/timeout so device speech
+   * can take over (never silence).
    */
-  private static async playElevenLabsAudio(
+  private static playElevenLabsAudio(
     text: string,
-    options?: TTSOptions
+    speed: number,
+    gen: number,
+    finish: (reason: SpeechEndReason) => void
   ): Promise<boolean> {
-    try {
-      const gatewayUrl = resolveDefaultGatewayUrl();
-      const encodedText = encodeURIComponent(text);
-      const streamUrl = `${gatewayUrl}/v1/tts/stream?token=${this.gatewayToken}&text=${encodedText}`;
+    return new Promise<boolean>((resolveStarted) => {
+      let player: AudioPlayer | null = null;
+      let started = false;
+      let settled = false;
 
-      const player = createAudioPlayer({ uri: streamUrl });
-      this.currentPlayer = player;
+      const settleStart = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(loadTimer);
+        if (!ok) cleanup();
+        resolveStarted(ok);
+      };
 
-      let hasFinished = false;
-
-      player.addListener('playbackStatusUpdate', (status) => {
-        if (status.didJustFinish && !hasFinished) {
-          hasFinished = true;
-          options?.onDone?.();
+      const cleanup = () => {
+        if (!player) return;
+        try {
+          player.pause();
           player.remove();
-          if (this.currentPlayer === player) {
-            this.currentPlayer = null;
-          }
+        } catch {
+          // ignore
         }
-      });
+        if (this.currentPlayer === player) this.currentPlayer = null;
+        player = null;
+      };
 
-      player.play();
-      return true;
-    } catch {
-      return false;
-    }
+      const loadTimer = setTimeout(() => settleStart(false), this.ELEVENLABS_LOAD_TIMEOUT_MS);
+
+      try {
+        const streamUrl = `${ENV.aiGatewayUrl}/v1/tts/stream?text=${encodeURIComponent(text)}`;
+        player = createAudioPlayer({
+          uri: streamUrl,
+          headers: { Authorization: `Bearer ${ENV.aiGatewayToken}` },
+        });
+
+        if (gen !== this.speakGeneration) {
+          settleStart(false);
+          return;
+        }
+        this.currentPlayer = player;
+
+        player.addListener('playbackStatusUpdate', (status: AudioStatus) => {
+          if (gen !== this.speakGeneration) return;
+
+          if (status.error) {
+            if (!started) {
+              settleStart(false); // fall back to device speech
+            } else {
+              cleanup();
+              finish('error');
+            }
+            return;
+          }
+
+          if (status.isLoaded && !started) {
+            started = true;
+            settleStart(true);
+          }
+
+          if (status.didJustFinish) {
+            cleanup();
+            finish('completed');
+          }
+        });
+
+        try {
+          if (speed !== 1 && typeof player.setPlaybackRate === 'function') {
+            player.setPlaybackRate(speed);
+          }
+        } catch {
+          // Playback rate is best-effort
+        }
+        player.play();
+      } catch {
+        settleStart(false);
+      }
+    });
   }
 
   /**
-   * Fallback: Native device TTS
+   * Device speech fallback.
    */
-  private static async speakWithDeviceTTS(text: string, options?: TTSOptions): Promise<void> {
+  private static async speakWithDeviceTTS(
+    text: string,
+    options: TTSOptions,
+    speed: number,
+    gen: number,
+    finish: (reason: SpeechEndReason) => void
+  ): Promise<void> {
     try {
-      const voice = options?.voice || (await this.getBestVoice()) || undefined;
+      const voice = options.voice || (await this.getBestVoice()) || undefined;
+      if (gen !== this.speakGeneration) return;
 
       Speech.speak(text, {
-        language: options?.language || this.defaultLanguage,
+        language: options.language || LanguageService.speechLocale(),
         voice,
-        pitch: options?.pitch || this.defaultPitch,
-        rate: options?.rate || this.defaultRate,
-        onDone: options?.onDone,
+        pitch: options.pitch || this.defaultPitch,
+        rate: this.BASE_DEVICE_RATE * speed,
+        onDone: () => finish('completed'),
+        onStopped: () => finish('stopped'),
         onError: (err) => {
-          if (options?.onError) {
-            options.onError(new Error(String(err)));
-          }
+          options.onError?.(new Error(String(err)));
+          finish('error');
         },
       });
     } catch (err: unknown) {
       const error = err instanceof Error ? err : new Error('TTS Speech error');
-      options?.onError?.(error);
+      options.onError?.(error);
+      finish('error');
     }
   }
 
-  /**
-   * Stop any current spoken audio immediately
-   */
-  public static async stop(): Promise<void> {
+  private static async stopAudio(): Promise<void> {
     try {
       if (this.currentPlayer) {
-        this.currentPlayer.pause();
-        this.currentPlayer.remove();
+        const p = this.currentPlayer;
         this.currentPlayer = null;
+        p.pause();
+        p.remove();
       }
-      await Speech.stop().catch(() => {});
+      await Speech.stop()?.catch?.(() => {});
     } catch {
       // Ignore errors when stopping
     }
   }
 
   /**
+   * Stop any current spoken audio immediately.
+   */
+  public static async stop(): Promise<void> {
+    this.speakGeneration++;
+    const pending = this.pending;
+    this.pending = null;
+    await this.stopAudio();
+    pending?.finish('stopped');
+  }
+
+  /**
    * Check if speech is currently playing
    */
   public static async isSpeaking(): Promise<boolean> {
+    if (this.pending) return true;
     if (this.currentPlayer && this.currentPlayer.playing) {
       return true;
     }

@@ -48,11 +48,25 @@ describe('DeviceAuthenticationService', () => {
     expect(res.error).toContain('cancelled');
   });
 
-  it('allows pass-through if device has no biometrics/PIN enrolled', async () => {
-    (LocalAuthentication.isEnrolledAsync as jest.Mock).mockResolvedValueOnce(false);
+  it('REFUSES to authenticate when the device has no screen lock at all', async () => {
+    (LocalAuthentication.getEnrolledLevelAsync as jest.Mock).mockResolvedValueOnce(
+      LocalAuthentication.SecurityLevel.NONE
+    );
+
+    const res = await DeviceAuthenticationService.authenticate();
+    expect(res.success).toBe(false);
+    expect(res.error).toContain('no screen lock');
+    expect(LocalAuthentication.authenticateAsync).not.toHaveBeenCalled();
+  });
+
+  it('prompts for PIN when only a device PIN (no biometrics) is set up', async () => {
+    (LocalAuthentication.getEnrolledLevelAsync as jest.Mock).mockResolvedValueOnce(
+      LocalAuthentication.SecurityLevel.SECRET
+    );
+    (LocalAuthentication.authenticateAsync as jest.Mock).mockResolvedValueOnce({ success: true });
 
     const res = await DeviceAuthenticationService.authenticate();
     expect(res.success).toBe(true);
-    expect(LocalAuthentication.authenticateAsync).not.toHaveBeenCalled();
+    expect(LocalAuthentication.authenticateAsync).toHaveBeenCalled();
   });
 });

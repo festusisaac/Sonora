@@ -1,33 +1,82 @@
 import {
   ConversationTurn,
   AIResponse,
+  AIIntent,
+  AIToolCall,
+  AIToolResult,
   PaymentDraftContext,
   DisambiguationCandidate,
 } from './aiTypes';
 import { WALLET_TOOLS } from './toolRegistry';
 import { ToolDispatcher } from './toolDispatcher';
 import { ProviderFactory } from './providers/ProviderFactory';
-import { IntentResolver } from './intentResolver';
+import { IntentResolver, IntentResolutionResult } from './intentResolver';
 import { ConversationContextManager } from './contextManager';
 import { ProactiveGuidance } from './proactiveGuidance';
 import { TTSService } from '../speech/tts';
 import { useAIStore } from '../../store/aiStore';
 import { useWalletStore } from '../../store/walletStore';
-import { WalletCreationService } from '../wallet/walletCreationService';
+import { useTransactionStore } from '../../store/transactionStore';
+import { WalletCreationService, WalletExistsError } from '../wallet/walletCreationService';
+import { VoiceBackupService } from '../wallet/voiceBackupService';
 import { StellarTestnetFundingService } from '../stellar/stellarTestnetFundingService';
-import { ContactService } from '../contacts/contactService';
+import { WalletKeyStorage } from '../security/walletKeyStorage';
+import { MnemonicHandoff } from '../security/mnemonicHandoff';
+import { LocalPreferencesService, PREFERENCE_KEYS } from '../storage/localStorage';
+import { ReceiptService, ReceiptData } from '../receipts/receiptService';
+import { LanguageService } from '../i18n/language';
+import { VoicePrefs } from '../preferences/voicePreferences';
+import { say } from '../i18n/phrases';
+
+export type NavigationTarget =
+  | string
+  | { pathname: string; params?: Record<string, string> };
+
+/** Intents that may leave an in-progress payment conversation without losing the draft. */
+const WORKFLOW_ESCAPE_INTENTS: AIIntent[] = [
+  'navigate',
+  'help',
+  'list_contacts',
+  'receive_funds',
+  'view_history',
+  'scan_qr',
+  'enable_usdc',
+  'greeting',
+  'save_recent_contact',
+  'add_contact',
+  'share_receipt',
+  'cash_out',
+];
+
+/** Maximum number of AI tool calls executed for a single user utterance. */
+const MAX_TOOL_CALLS_PER_TURN = 3;
+
+/** `isPrivate`: the text contains money amounts governed by Settings › Speak money aloud. */
+type ToolHandlingOutcome = { text?: string; response?: AIResponse; isPrivate?: boolean };
+
+const PRIVACY_QUESTION =
+  'Someone nearby might hear this. Read it aloud, or show it on screen only?';
 
 export class SonoraAIOrchestrator {
   private static instance: SonoraAIOrchestrator;
   private contextManager: ConversationContextManager;
-  private onSpeakingDone?: () => void;
+  private onNavigate?: (target: NavigationTarget) => void;
+  private currentScreen = '/';
+  /** Incremented whenever the user cancels; in-flight work from older generations is dropped. */
+  private workflowGeneration = 0;
+  /** Money details waiting for "read aloud" / "screen only". */
+  private pendingPrivateText: string | null = null;
 
   private constructor() {
     this.contextManager = new ConversationContextManager();
   }
 
-  public setOnSpeakingDone(cb: (() => void) | undefined): void {
-    this.onSpeakingDone = cb;
+  public setCurrentScreen(screen: string): void {
+    this.currentScreen = screen || '/';
+  }
+
+  public setOnNavigate(cb: ((target: NavigationTarget) => void) | undefined): void {
+    this.onNavigate = cb;
   }
 
   public static getInstance(): SonoraAIOrchestrator {
@@ -39,6 +88,21 @@ export class SonoraAIOrchestrator {
 
   public getContextManager(): ConversationContextManager {
     return this.contextManager;
+  }
+
+  /**
+   * Cancels any in-progress payment conversation immediately — safe to call while
+   * another request is still being processed (e.g. waiting on the AI or Horizon).
+   */
+  public async cancelActiveWorkflow(): Promise<AIResponse> {
+    this.workflowGeneration++;
+    const message = this.contextManager.cancelWorkflow();
+    const store = useAIStore.getState();
+    store.setWorkflowStep('idle');
+    store.setActiveDraft(null);
+    useTransactionStore.getState().clearTransaction();
+    await this.speak(message);
+    return { text: message, intent: 'cancel', suggestedQuickReplies: ['Check Balance', 'Send XLM'] };
   }
 
   /**
@@ -55,6 +119,11 @@ export class SonoraAIOrchestrator {
 
     const store = useAIStore.getState();
     store.setAssistantState('thinking');
+    let effectivePublicKey = activePublicKey || useWalletStore.getState().publicKey;
+    if (!effectivePublicKey) {
+      await useWalletStore.getState().initializeFromStorage().catch(() => {});
+      effectivePublicKey = useWalletStore.getState().publicKey;
+    }
 
     const userTurn: ConversationTurn = {
       id: `turn-user-${Date.now()}`,
@@ -72,24 +141,67 @@ export class SonoraAIOrchestrator {
       // Handle STOP command immediately
       if (resolution.intent === 'stop') {
         await TTSService.stop();
-        store.setAssistantState('idle');
         return { text: '', intent: 'stop' };
+      }
+
+      // Answer to "Read it aloud, or show it on screen only?"
+      if (this.pendingPrivateText) {
+        const pending = this.pendingPrivateText;
+        const lower = input.toLowerCase();
+        if (/\b(read|speak|say|tell)\b.*\b(aloud|out|it|me)\b|^read aloud$|^yes\b/.test(lower)) {
+          this.pendingPrivateText = null;
+          return await this.speakAndReturn(pending, 'check_balance');
+        }
+        if (/\bscreen\b|\bshow\b|\bdon'?t read\b|\bdo not read\b|\bno\b|\bprivate\b/.test(lower)) {
+          this.pendingPrivateText = null;
+          return await this.showOnScreenOnly(pending, 'check_balance');
+        }
+        this.pendingPrivateText = null; // anything else moves on
+      }
+
+      // Active Hands-Free Voice Recovery Phrase Session (/wallet/create)
+      if (VoiceBackupService.hasActivePhraseSession()) {
+        const phraseRes = await VoiceBackupService.handlePhraseVoiceCommand(input);
+        if (phraseRes.handled && phraseRes.speech) {
+          if (phraseRes.navigateTo) {
+            this.onNavigate?.(phraseRes.navigateTo);
+          }
+          await this.speak(phraseRes.speech, { redactFromAIHistory: true });
+          return {
+            text: '[Private recovery phrase step spoken securely]',
+            intent: 'general_query',
+            suggestedQuickReplies: ['Next', 'Repeat', 'Verify Backup'],
+          };
+        }
+      }
+
+      // Active Hands-Free Voice Verification Quiz (/wallet/backup-verify)
+      if (VoiceBackupService.hasActiveVerifySession()) {
+        const verifyRes = await VoiceBackupService.handleVerifyVoiceCommand(input);
+        if (verifyRes.handled && verifyRes.speech) {
+          if (verifyRes.navigateTo) {
+            this.onNavigate?.(verifyRes.navigateTo);
+          }
+          await this.speak(verifyRes.speech, { redactFromAIHistory: true });
+          return {
+            text: verifyRes.speech,
+            intent: 'general_query',
+            suggestedQuickReplies: ['Option 1', 'Option 2', 'Option 3', 'Option 4'],
+          };
+        }
       }
 
       // Handle REPEAT command
       if (resolution.intent === 'repeat') {
-        const lastSpoken = this.contextManager.getLastSpokenText() || store.lastSpokenMessage || 'There is nothing to repeat.';
-        await this.speak(lastSpoken);
+        const lastSpoken =
+          this.contextManager.getLastSpokenText() || store.lastSpokenMessage || 'There is nothing to repeat.';
+        await this.speak(lastSpoken, { skipHistory: true });
         return { text: lastSpoken, intent: 'repeat' };
       }
 
       // Handle CANCEL command
       if (resolution.intent === 'cancel') {
-        const message = this.contextManager.cancelWorkflow();
-        store.setWorkflowStep('idle');
-        store.setActiveDraft(null);
-        await this.speak(message);
-        return { text: message, intent: 'cancel', suggestedQuickReplies: ['Check Balance', 'Send XLM'] };
+        return await this.cancelActiveWorkflow();
       }
 
       // Handle SPEECH SPEED adjustment
@@ -101,546 +213,77 @@ export class SonoraAIOrchestrator {
           parameters: { speed: newSpeed },
         });
         store.setSpeechSpeed(newSpeed);
+        TTSService.setDefaultRate(newSpeed);
         const text = `Speech speed adjusted to ${newSpeed > 1 ? 'faster' : 'slower'}.`;
         await this.speak(text);
         return { text, intent: 'adjust_speech' };
       }
 
-      // Handle conversational interruption: checking balance while an active payment draft is in progress
-      const currentStep = this.contextManager.getStep();
-      if (
-        resolution.intent === 'check_balance' &&
-        (currentStep === 'collecting_payment_details' ||
-          currentStep === 'awaiting_review' ||
-          currentStep === 'disambiguating_recipient')
-      ) {
-        const toolResult = await ToolDispatcher.executeToolCall(
-          { id: `call-${Date.now()}`, name: 'getBalances', parameters: {} },
-          activePublicKey
-        );
-        let balanceSpeech = 'You currently have 0 XLM available to spend.';
-        if (!toolResult.error && toolResult.result) {
-          const balances = toolResult.result as {
-            nativeBalance: string;
-            availableNativeBalance: string;
-          };
-          balanceSpeech = `You currently have ${ProactiveGuidance.formatAmountForSpeech(balances.availableNativeBalance, 'XLM')} available to spend.`;
-        }
-
-        const draft = this.contextManager.getDraft();
-        let reminder = '';
-        if (currentStep === 'awaiting_review' && draft.amount) {
-          reminder = ` You have an active draft to send ${draft.amount} ${draft.asset || 'XLM'} to ${draft.recipientName || draft.recipient?.slice(0, 8)}. Would you like to confirm, or say cancel?`;
-        } else if (currentStep === 'collecting_payment_details') {
-          if (draft.recipientName || draft.recipient) {
-            reminder = ` You are preparing a payment to ${draft.recipientName || draft.recipient?.slice(0, 8)}. How much would you like to send?`;
-          } else {
-            reminder = ' Who would you like to send your payment to?';
-          }
-        } else if (currentStep === 'disambiguating_recipient') {
-          reminder = ' Which contact did you want to select?';
-        }
-
-        const fullResponse = `${balanceSpeech}${reminder}`;
-        await this.speak(fullResponse);
-        return {
-          text: fullResponse,
-          intent: 'check_balance',
-          workflowState: currentStep,
-          suggestedQuickReplies: currentStep === 'awaiting_review' ? ['Confirm', 'Cancel'] : ['Cancel'],
-        };
+      // Language switching
+      if (resolution.intent === 'set_language' && resolution.entities.language) {
+        await LanguageService.set(resolution.entities.language);
+        return await this.speakAndReturn(say('languageSet'), 'set_language');
       }
 
+      // Contacts and receipts: precise commands, handled locally (online or offline)
+      const quick = await this.handleContactAndReceiptIntents(resolution, input, effectivePublicKey);
+      if (quick) return quick;
+
+      const currentStep = this.contextManager.getStep();
+      const inPaymentWorkflow =
+        currentStep === 'collecting_payment_details' ||
+        currentStep === 'awaiting_review' ||
+        currentStep === 'disambiguating_recipient';
+
+      // Conversational interruption: checking balance while a payment draft is in progress
+      if (resolution.intent === 'check_balance' && inPaymentWorkflow) {
+        return await this.answerBalanceDuringWorkflow(effectivePublicKey, currentStep);
+      }
+
+      const escapesWorkflow = WORKFLOW_ESCAPE_INTENTS.includes(resolution.intent);
+
       // 2. State Machine: active disambiguation
-      if (currentStep === 'disambiguating_recipient') {
-        const draft = this.contextManager.getDraft();
-        const candidates = draft.disambiguationCandidates || [];
-        let chosen: DisambiguationCandidate | undefined = undefined;
-
-        if (resolution.entities.choiceIndex && candidates[resolution.entities.choiceIndex - 1]) {
-          chosen = candidates[resolution.entities.choiceIndex - 1];
-        } else {
-          // Check if user spoke a candidate name
-          chosen = candidates.find((c) =>
-            input.toLowerCase().includes(c.name.toLowerCase())
-          );
-        }
-
-        if (chosen) {
-          this.contextManager.resolveDisambiguation(chosen);
-          const updatedDraft = this.contextManager.getDraft();
-
-          if (!updatedDraft.amount) {
-            const prompt = `Selected ${chosen.name}. How much would you like to send?`;
-            store.setWorkflowStep('collecting_payment_details');
-            await this.speak(prompt);
-            return {
-              text: prompt,
-              intent: 'send_payment',
-              workflowState: 'collecting_payment_details',
-              suggestedQuickReplies: ['5 XLM', '10 XLM', 'Cancel'],
-            };
-          } else {
-            // Both recipient and amount ready: prepare draft
-            return await this.executePaymentPreparation(activePublicKey);
-          }
-        } else {
-          const prompt = ProactiveGuidance.formatDisambiguationPrompt(candidates);
-          await this.speak(prompt);
-          return {
-            text: prompt,
-            intent: 'confirm_choice',
-            workflowState: 'disambiguating_recipient',
-          };
-        }
+      if (currentStep === 'disambiguating_recipient' && !escapesWorkflow) {
+        return await this.handleDisambiguationStep(resolution, input, effectivePublicKey);
       }
 
       // 3. State Machine: collecting payment details
-      if (currentStep === 'collecting_payment_details') {
-        const updates: Partial<PaymentDraftContext> = {};
-        if (resolution.entities.amount) updates.amount = resolution.entities.amount;
-        if (resolution.entities.recipient) updates.recipient = resolution.entities.recipient;
-        if (resolution.entities.asset) updates.asset = resolution.entities.asset;
-        if (resolution.entities.memo) updates.memo = resolution.entities.memo;
-
-        this.contextManager.updateDraft(updates);
-        const currentDraft = this.contextManager.getDraft();
-
-        if (!currentDraft.recipient) {
-          const prompt = ProactiveGuidance.formatMissingFieldPrompt('recipient');
-          await this.speak(prompt);
-          return {
-            text: prompt,
-            intent: 'send_payment',
-            workflowState: 'collecting_payment_details',
-            suggestedQuickReplies: ['To Amina', 'To David', 'Cancel'],
-          };
-        }
-
-        if (!currentDraft.amount) {
-          const prompt = ProactiveGuidance.formatMissingFieldPrompt('amount');
-          await this.speak(prompt);
-          return {
-            text: prompt,
-            intent: 'send_payment',
-            workflowState: 'collecting_payment_details',
-            suggestedQuickReplies: ['5 XLM', '10 XLM', 'Cancel'],
-          };
-        }
-
-        // Both recipient and amount are present: prepare draft
-        return await this.executePaymentPreparation(activePublicKey);
+      if (currentStep === 'collecting_payment_details' && !escapesWorkflow) {
+        return await this.handleCollectingStep(resolution, input, effectivePublicKey);
       }
 
       // 4. State Machine: awaiting review
-      if (currentStep === 'awaiting_review') {
-        const draft = this.contextManager.getDraft();
-        if (resolution.intent === 'confirm_choice') {
-          const prompt = 'To authorize and sign this payment, please use biometric confirmation or enter your device PIN on your screen.';
-          store.setWorkflowStep('awaiting_authorization');
-          await this.speak(prompt);
-          return {
-            text: prompt,
-            intent: 'confirm_choice',
-            workflowState: 'awaiting_authorization',
-            suggestedQuickReplies: ['Authorize Now', 'Cancel'],
-          };
-        } else {
-          const review = ProactiveGuidance.formatReviewSummary(draft);
-          await this.speak(review);
-          return {
-            text: review,
-            intent: 'send_payment',
-            workflowState: 'awaiting_review',
-            suggestedQuickReplies: ['Confirm', 'Cancel'],
-          };
+      if (currentStep === 'awaiting_review' && !escapesWorkflow) {
+        return await this.handleReviewStep(resolution);
+      }
+
+      // Confirmation words with nothing waiting for confirmation
+      if (resolution.intent === 'confirm_payment' || resolution.intent === 'affirm') {
+        const text = say('nothingToConfirm');
+        await this.speak(text);
+        return { text, intent: resolution.intent, suggestedQuickReplies: ['Send XLM', 'Help'] };
+      }
+
+      // 5. Live AI Provider (Gemini) first for universal, context-aware understanding.
+      // The deterministic IntentResolver is the fallback when offline or in Mock mode.
+      const provider = ProviderFactory.getInstance().getProvider();
+      if (provider.name !== 'MockAIProvider' && provider.isConfigured()) {
+        const aiContext = this.buildAIContext(effectivePublicKey, currentStep);
+        const liveResponse = await provider.generateResponse(
+          this.contextManager.getTurns(),
+          WALLET_TOOLS,
+          aiContext
+        );
+        if (!liveResponse.isOfflineFallback) {
+          return await this.executeAIResponse(liveResponse, input, effectivePublicKey);
         }
       }
 
-      // 5. Handling New Intent Resolution
-      switch (resolution.intent) {
-        case 'create_wallet': {
-          const currentPk = activePublicKey || useWalletStore.getState().publicKey;
-          if (currentPk) {
-            const existingMsg = `You already have an active Stellar wallet. Your public key starts with ${currentPk.slice(0, 4)} and ends with ${currentPk.slice(-4)}. You can ask me to check your balance, send payments, or view your history.`;
-            await this.speak(existingMsg);
-            return {
-              text: existingMsg,
-              intent: 'create_wallet',
-              suggestedQuickReplies: ['Check Balance', 'Send XLM', 'My Address'],
-            };
-          }
-
-          const creatingMsg = 'Creating your new non-custodial Stellar wallet and setting up your account on the Stellar Network...';
-          await this.speak(creatingMsg);
-
-          try {
-            const creation = await WalletCreationService.createWallet();
-            let fundingSuccess = false;
-            try {
-              const fundRes = await StellarTestnetFundingService.fundAccount(creation.publicKey);
-              fundingSuccess = Boolean(fundRes.success);
-            } catch {
-              // Funding can be retried if Friendbot is congested
-            }
-
-            const wStore = useWalletStore.getState();
-            wStore.setPublicKey(creation.publicKey);
-            wStore.setBackedUp(false);
-            if (fundingSuccess) {
-              wStore.setBalances([
-                {
-                  code: 'XLM',
-                  balance: '10000.0000000',
-                },
-              ]);
-            }
-
-            const welcomeDone = fundingSuccess
-              ? 'Congratulations! Your new Stellar wallet has been created and funded with 10,000 test XLM on the Stellar Network. Your wallet is active. Would you like to check your balance, or write down your recovery phrase?'
-              : 'Your new Stellar wallet has been created successfully. Your account is active. Would you like to check your balance, or write down your recovery phrase?';
-
-            await this.speak(welcomeDone);
-            return {
-              text: welcomeDone,
-              intent: 'create_wallet',
-              suggestedQuickReplies: ['Check Balance', 'My Address', 'History'],
-            };
-          } catch (err: unknown) {
-            const errorMsg = `Sorry, I encountered an issue creating your wallet: ${err instanceof Error ? err.message : 'Unknown error'}. Please try again.`;
-            await this.speak(errorMsg);
-            return {
-              text: errorMsg,
-              intent: 'create_wallet',
-              suggestedQuickReplies: ['Try Again', 'Help'],
-            };
-          }
-        }
-
-        case 'check_balance': {
-          const toolResult = await ToolDispatcher.executeToolCall(
-            { id: `call-${Date.now()}`, name: 'getBalances', parameters: {} },
-            activePublicKey
-          );
-          if (toolResult.error) {
-            const errorText = `Unable to retrieve balance: ${toolResult.error}`;
-            await this.speak(errorText);
-            return { text: errorText, intent: 'check_balance' };
-          }
-          const balances = toolResult.result as {
-            nativeBalance: string;
-            availableNativeBalance: string;
-            assetBalances: { assetCode: string; balance: string }[];
-          };
-          const speech = `Your total Stellar balance is ${ProactiveGuidance.formatAmountForSpeech(balances.nativeBalance, 'XLM')}. Your available balance after minimum reserves is ${ProactiveGuidance.formatAmountForSpeech(balances.availableNativeBalance, 'XLM')}.`;
-          await this.speak(speech);
-          return {
-            text: speech,
-            intent: 'check_balance',
-            suggestedQuickReplies: ['Send XLM', 'My Address', 'History'],
-          };
-        }
-
-        case 'receive_funds': {
-          const toolResult = await ToolDispatcher.executeToolCall(
-            { id: `call-${Date.now()}`, name: 'getReceivingAddress', parameters: {} },
-            activePublicKey
-          );
-          if (toolResult.error) {
-            const err = `Could not fetch address: ${toolResult.error}`;
-            await this.speak(err);
-            return { text: err, intent: 'receive_funds' };
-          }
-          const data = toolResult.result as { publicKey: string };
-          const spokenAddr = ProactiveGuidance.formatAddressForSpeech(data.publicKey);
-          const speech = `Your Stellar receiving address is ${spokenAddr}. Your full public address and QR code are displayed on screen.`;
-          await this.speak(speech);
-          return {
-            text: speech,
-            intent: 'receive_funds',
-            suggestedQuickReplies: ['Check Balance', 'Send XLM'],
-          };
-        }
-
-        case 'list_contacts': {
-          const toolResult = await ToolDispatcher.executeToolCall(
-            { id: `call-${Date.now()}`, name: 'listContacts', parameters: {} }
-          );
-          const data = toolResult.result as { contacts: { name: string }[]; count: number };
-          if (data.count === 0) {
-            const speech = 'You do not have any saved contacts yet. You can add one by speaking their name and Stellar address.';
-            await this.speak(speech);
-            return { text: speech, intent: 'list_contacts', suggestedQuickReplies: ['Add Contact', 'Check Balance'] };
-          }
-          const names = data.contacts.map((c) => c.name).join(', ');
-          const speech = `You have ${data.count} saved contact${data.count === 1 ? '' : 's'}: ${names}.`;
-          await this.speak(speech);
-          return {
-            text: speech,
-            intent: 'list_contacts',
-            suggestedQuickReplies: ['Send Money', 'Add Contact'],
-          };
-        }
-
-        case 'view_history': {
-          const toolResult = await ToolDispatcher.executeToolCall(
-            { id: `call-${Date.now()}`, name: 'getTransactionHistory', parameters: { limit: 3 } },
-            activePublicKey
-          );
-          if (toolResult.error) {
-            const err = `Could not load transaction history: ${toolResult.error}`;
-            await this.speak(err);
-            return { text: err, intent: 'view_history' };
-          }
-          const data = toolResult.result as { history: { type: string; amount?: string; assetCode?: string; destination?: string }[]; count: number };
-          if (data.count === 0) {
-            const speech = 'No recent transactions found on Stellar Testnet for your account.';
-            await this.speak(speech);
-            return { text: speech, intent: 'view_history' };
-          }
-          const summary = data.history
-            .map((tx, idx) => `${idx + 1}: ${tx.type === 'payment' ? 'Payment of ' + tx.amount + ' ' + (tx.assetCode || 'XLM') : tx.type}`)
-            .join('. ');
-          const speech = `Recent activity: ${summary}.`;
-          await this.speak(speech);
-          return { text: speech, intent: 'view_history', suggestedQuickReplies: ['Check Balance', 'Send XLM'] };
-        }
-
-        case 'send_payment': {
-          this.contextManager.startPaymentWorkflow(resolution.entities);
-          const currentDraft = this.contextManager.getDraft();
-
-          if (!currentDraft.recipient) {
-            const prompt = ProactiveGuidance.formatMissingFieldPrompt('recipient');
-            store.setWorkflowStep('collecting_payment_details');
-            await this.speak(prompt);
-            return {
-              text: prompt,
-              intent: 'send_payment',
-              workflowState: 'collecting_payment_details',
-              suggestedQuickReplies: ['To Amina', 'To David', 'Cancel'],
-            };
-          }
-
-          if (!currentDraft.amount) {
-            const prompt = ProactiveGuidance.formatMissingFieldPrompt('amount');
-            store.setWorkflowStep('collecting_payment_details');
-            await this.speak(prompt);
-            return {
-              text: prompt,
-              intent: 'send_payment',
-              workflowState: 'collecting_payment_details',
-              suggestedQuickReplies: ['5 XLM', '10 XLM', 'Cancel'],
-            };
-          }
-
-          return await this.executePaymentPreparation(activePublicKey);
-        }
-
-        case 'greeting': {
-          const speech =
-            "Hello! I am SONORA, your voice wallet companion. I'm listening. How can I help you with your Stellar wallet today?";
-          await this.speak(speech);
-          return {
-            text: speech,
-            intent: 'greeting',
-            suggestedQuickReplies: ['Check Balance', 'Send XLM', 'My Address'],
-          };
-        }
-
-        case 'help': {
-          const speech =
-            'SONORA is your voice-first Stellar wallet companion. You can say: Check my balance, Send 5 XLM to David, Show my address, List my contacts, Show recent transactions, Speak slower, or Stop at any time.';
-          await this.speak(speech);
-          return {
-            text: speech,
-            intent: 'help',
-            suggestedQuickReplies: ['Check Balance', 'Send XLM', 'My Address', 'Contacts'],
-          };
-        }
-
-        default: {
-          // Dynamic interaction via Google Gemini AI
-          const provider = ProviderFactory.getInstance().getProvider();
-          const aiResponse = await provider.generateResponse(
-            this.contextManager.getTurns(),
-            WALLET_TOOLS
-          );
-
-          if (aiResponse.toolCalls && aiResponse.toolCalls.length > 0) {
-            const toolCall = aiResponse.toolCalls[0];
-            const toolResult = await ToolDispatcher.executeToolCall(toolCall, activePublicKey);
-            const toolResultTurn: ConversationTurn = {
-              id: `tool-${Date.now()}`,
-              role: 'tool',
-              content: JSON.stringify(toolResult.result || toolResult.error),
-              toolCallId: toolCall.id,
-              timestamp: Date.now(),
-            };
-            this.contextManager.addTurn(toolResultTurn);
-
-            // Synthesize the natural spoken outcome of the executed tool
-            let outcomeText = '';
-            if (toolCall.name === 'createWallet') {
-              if (toolResult.error) {
-                outcomeText = `Sorry, I encountered an issue creating your wallet: ${toolResult.error}`;
-              } else {
-                const res = toolResult.result as { success?: boolean; funded?: boolean; publicKey?: string };
-                outcomeText = res.funded
-                  ? 'Congratulations! Your new non-custodial Stellar wallet has been created and funded with 10,000 test XLM on the Stellar Network! Your account is active. Would you like to check your balance, or write down your recovery phrase?'
-                  : 'Your new non-custodial Stellar wallet has been created successfully. Would you like to check your balance or verify your backup?';
-              }
-            } else if (toolCall.name === 'getBalances') {
-              if (toolResult.error) {
-                outcomeText = `Unable to retrieve your balance: ${toolResult.error}`;
-              } else {
-                const balances = toolResult.result as { nativeBalance: string; availableNativeBalance: string };
-                outcomeText = `Your total Stellar balance is ${ProactiveGuidance.formatAmountForSpeech(balances.nativeBalance, 'XLM')}, with ${ProactiveGuidance.formatAmountForSpeech(balances.availableNativeBalance, 'XLM')} available to spend.`;
-              }
-            } else if (toolCall.name === 'getReceivingAddress') {
-              if (toolResult.error) {
-                outcomeText = `Could not fetch address: ${toolResult.error}`;
-              } else {
-                const data = toolResult.result as { publicKey: string };
-                outcomeText = `Your Stellar receiving address is ${ProactiveGuidance.formatAddressForSpeech(data.publicKey)}. Your full address and QR code are displayed on screen.`;
-              }
-            } else if (toolCall.name === 'listContacts') {
-              const data = toolResult.result as { contacts: { name: string }[]; count: number };
-              outcomeText =
-                data.count === 0
-                  ? 'You do not have any saved contacts yet. You can add one by speaking their name and Stellar address.'
-                  : `You have ${data.count} saved contact${data.count === 1 ? '' : 's'}: ${data.contacts.map((c) => c.name).join(', ')}.`;
-            } else if (toolCall.name === 'getTransactionHistory') {
-              const data = toolResult.result as {
-                history: { type: string; amount?: string; assetCode?: string }[];
-                count: number;
-              };
-              outcomeText =
-                data.count === 0
-                  ? 'No recent transactions found on Stellar Testnet for your account.'
-                  : `Recent activity: ${data.history
-                      .map(
-                        (tx, idx) =>
-                          `${idx + 1}: ${tx.type === 'payment' ? 'Payment of ' + tx.amount + ' ' + (tx.assetCode || 'XLM') : tx.type}`
-                      )
-                      .join('. ')}.`;
-            } else if (toolCall.name === 'preparePayment') {
-              const params = (toolCall.parameters || {}) as Record<string, string>;
-              const parsedEntities = IntentResolver.resolve(input).entities;
-              const recipient = params.recipient || parsedEntities.recipient;
-              const amount = params.amount || parsedEntities.amount;
-              const assetCode = (params.assetCode || parsedEntities.asset || 'XLM') as 'XLM' | 'USDC';
-              const memo = params.memo || parsedEntities.memo;
-
-              this.contextManager.startPaymentWorkflow({ recipient, amount, asset: assetCode, memo });
-              const currentDraft = this.contextManager.getDraft();
-
-              if (!currentDraft.recipient) {
-                const prompt = ProactiveGuidance.formatMissingFieldPrompt('recipient');
-                store.setWorkflowStep('collecting_payment_details');
-                await this.speak(prompt);
-                return {
-                  text: prompt,
-                  intent: 'send_payment',
-                  workflowState: 'collecting_payment_details',
-                  suggestedQuickReplies: ['To Amina', 'To David', 'Cancel'],
-                };
-              }
-
-              if (!currentDraft.amount) {
-                const prompt = ProactiveGuidance.formatMissingFieldPrompt('amount');
-                store.setWorkflowStep('collecting_payment_details');
-                await this.speak(prompt);
-                return {
-                  text: prompt,
-                  intent: 'send_payment',
-                  workflowState: 'collecting_payment_details',
-                  suggestedQuickReplies: ['5 XLM', '10 XLM', 'Cancel'],
-                };
-              }
-
-              return await this.executePaymentPreparation(activePublicKey);
-            } else if (toolCall.name === 'findContact') {
-              const query = String(toolCall.parameters?.query || '');
-              const matches = await ContactService.findContacts(query);
-              if (matches.length === 1) {
-                const paymentEntities = IntentResolver.resolve(input).entities;
-                this.contextManager.startPaymentWorkflow({
-                  recipient: matches[0].address,
-                  recipientName: matches[0].name,
-                  amount: paymentEntities.amount,
-                  asset: paymentEntities.asset || 'XLM',
-                });
-                if (paymentEntities.amount) {
-                  return await this.executePaymentPreparation(activePublicKey);
-                } else {
-                  const prompt = `Selected ${matches[0].name}. How much would you like to send?`;
-                  store.setWorkflowStep('collecting_payment_details');
-                  await this.speak(prompt);
-                  return {
-                    text: prompt,
-                    intent: 'send_payment',
-                    workflowState: 'collecting_payment_details',
-                    suggestedQuickReplies: ['5 XLM', '10 XLM', 'Cancel'],
-                  };
-                }
-              } else if (matches.length > 1) {
-                const candidates = matches.map((c: { id: string; name: string; address: string }, i: number) => ({
-                  id: c.id,
-                  name: c.name,
-                  address: c.address,
-                  index: i + 1,
-                }));
-                this.contextManager.setDisambiguation(candidates);
-                store.setWorkflowStep('disambiguating_recipient');
-                const prompt = ProactiveGuidance.formatDisambiguationPrompt(candidates);
-                await this.speak(prompt);
-                return {
-                  text: prompt,
-                  intent: 'send_payment',
-                  workflowState: 'disambiguating_recipient',
-                };
-              } else {
-                outcomeText = `No contact found matching ${query}. You can say their Stellar address to send directly.`;
-              }
-            } else if (toolCall.name === 'addContact') {
-              const name = String(toolCall.parameters?.name || '');
-              const address = String(toolCall.parameters?.address || '');
-              if (name && address) {
-                await ContactService.addContact(name, address);
-                outcomeText = `Saved contact ${name} with address ${ProactiveGuidance.formatAddressForSpeech(address)}.`;
-              } else {
-                outcomeText = 'Please provide both a contact name and a valid Stellar G-address to save a contact.';
-              }
-            } else if (toolCall.name === 'getNetworkStatus') {
-              outcomeText = 'The Stellar Testnet is online, operational, and connected to SONORA.';
-            }
-
-            if (outcomeText) {
-              await this.speak(outcomeText);
-              return {
-                text: outcomeText,
-                intent: (aiResponse.intent as any) || (toolCall.name as any) || 'general_query',
-                suggestedQuickReplies: ['Check Balance', 'Send XLM', 'My Address'],
-              };
-            }
-          }
-
-          let responseText = aiResponse.text;
-          if (!responseText || responseText === 'Executing request...') {
-            responseText = "I'm here to help you manage your Stellar wallet. How can I assist you?";
-          }
-          await this.speak(responseText);
-          return {
-            text: responseText,
-            intent: aiResponse.intent || 'general_query',
-            suggestedQuickReplies: aiResponse.suggestedQuickReplies || ['Check Balance', 'Send XLM', 'Help'],
-          };
-        }
-      }
+      // 6. Offline / Mock Deterministic Intent Resolution
+      return await this.handleOfflineIntent(resolution, input, effectivePublicKey, currentStep);
     } catch (err: unknown) {
       const errorMsg = err instanceof Error ? err.message : String(err);
-      const text = `Sorry, an error occurred: ${errorMsg}`;
+      const text = say('somethingWrong', { error: errorMsg });
       await this.speak(text);
       return { text, intent: 'unknown' };
     } finally {
@@ -648,14 +291,853 @@ export class SonoraAIOrchestrator {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Payment workflow steps
+  // ---------------------------------------------------------------------------
+
+  private async answerBalanceDuringWorkflow(
+    effectivePublicKey: string | null | undefined,
+    currentStep: string
+  ): Promise<AIResponse> {
+    const toolResult = await ToolDispatcher.executeToolCall(
+      { id: `call-${Date.now()}`, name: 'getBalances', parameters: {} },
+      effectivePublicKey
+    );
+    let balanceSpeech = 'I could not check your balance right now.';
+    if (!toolResult.error && toolResult.result) {
+      const balances = toolResult.result as { availableNativeBalance: string };
+      balanceSpeech = `You currently have ${ProactiveGuidance.formatAmountForSpeech(balances.availableNativeBalance, 'XLM')} available to spend.`;
+    }
+
+    const draft = this.contextManager.getDraft();
+    const who = draft.recipientName || (draft.recipient ? ProactiveGuidance.formatAddressForSpeech(draft.recipient) : '');
+    let reminder = '';
+    if (currentStep === 'awaiting_review' && draft.amount) {
+      reminder = ` You have a payment ready: ${ProactiveGuidance.formatExactAmountForSpeech(draft.amount, draft.asset || 'XLM')} to ${who}. Say confirm payment to authorize it, or say cancel.`;
+    } else if (currentStep === 'collecting_payment_details') {
+      reminder = who
+        ? ` You are preparing a payment to ${who}. How much would you like to send?`
+        : ' Who would you like to send your payment to?';
+    } else if (currentStep === 'disambiguating_recipient') {
+      reminder = ' Which contact did you want to select?';
+    }
+
+    const fullResponse = `${balanceSpeech}${reminder}`;
+    await this.speak(fullResponse);
+    return {
+      text: fullResponse,
+      intent: 'check_balance',
+      workflowState: currentStep as AIResponse['workflowState'],
+      suggestedQuickReplies: currentStep === 'awaiting_review' ? ['Confirm Payment', 'Cancel'] : ['Cancel'],
+    };
+  }
+
+  private async handleDisambiguationStep(
+    resolution: IntentResolutionResult,
+    input: string,
+    effectivePublicKey: string | null | undefined
+  ): Promise<AIResponse> {
+    const store = useAIStore.getState();
+    const draft = this.contextManager.getDraft();
+    const candidates = draft.disambiguationCandidates || [];
+    let chosen: DisambiguationCandidate | undefined;
+
+    // Only an explicit option pick ("option 2", "second") or the spoken name selects a contact.
+    // A bare "yes" never picks a recipient on the user's behalf.
+    if (
+      resolution.intent === 'confirm_choice' &&
+      resolution.entities.choiceIndex &&
+      candidates[resolution.entities.choiceIndex - 1]
+    ) {
+      chosen = candidates[resolution.entities.choiceIndex - 1];
+    } else {
+      const lowered = input.toLowerCase();
+      const byName = candidates.filter((c) => lowered.includes(c.name.toLowerCase()));
+      if (byName.length === 1) chosen = byName[0];
+    }
+
+    if (!chosen) {
+      const prompt = ProactiveGuidance.formatDisambiguationPrompt(candidates);
+      await this.speak(prompt);
+      return { text: prompt, intent: 'confirm_choice', workflowState: 'disambiguating_recipient' };
+    }
+
+    this.contextManager.resolveDisambiguation(chosen);
+    const updatedDraft = this.contextManager.getDraft();
+
+    if (!updatedDraft.amount) {
+      const prompt = `Selected ${chosen.name}, address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(chosen.address, 4)}. How much would you like to send?`;
+      store.setWorkflowStep('collecting_payment_details');
+      await this.speak(prompt);
+      return {
+        text: prompt,
+        intent: 'send_payment',
+        workflowState: 'collecting_payment_details',
+        suggestedQuickReplies: ['5 XLM', '10 XLM', 'Cancel'],
+      };
+    }
+    return await this.executePaymentPreparation(effectivePublicKey);
+  }
+
+  private async handleCollectingStep(
+    resolution: IntentResolutionResult,
+    input: string,
+    effectivePublicKey: string | null | undefined
+  ): Promise<AIResponse> {
+    const updates: Partial<PaymentDraftContext> = {};
+    if (resolution.entities.amount) updates.amount = resolution.entities.amount;
+    if (resolution.entities.recipient) updates.recipient = resolution.entities.recipient;
+    // Only change the asset when the user actually named one (the resolver defaults to XLM)
+    if (resolution.entities.asset && /\b(usdc|dollars?|xlm|lumens?)\b/i.test(input)) {
+      updates.asset = resolution.entities.asset;
+    }
+    if (resolution.entities.memo) updates.memo = resolution.entities.memo;
+
+    this.contextManager.updateDraft(updates);
+    return await this.continuePaymentDraft(effectivePublicKey);
+  }
+
+  /** Asks for whatever is missing, or prepares the draft when complete. */
+  private async continuePaymentDraft(
+    effectivePublicKey: string | null | undefined
+  ): Promise<AIResponse> {
+    const store = useAIStore.getState();
+    const currentDraft = this.contextManager.getDraft();
+
+    if (!currentDraft.recipient) {
+      const prompt = ProactiveGuidance.formatMissingFieldPrompt('recipient');
+      store.setWorkflowStep('collecting_payment_details');
+      await this.speak(prompt);
+      return {
+        text: prompt,
+        intent: 'send_payment',
+        workflowState: 'collecting_payment_details',
+        suggestedQuickReplies: ['Scan QR Code', 'Cancel'],
+      };
+    }
+
+    if (!currentDraft.amount) {
+      const prompt = ProactiveGuidance.formatMissingFieldPrompt('amount');
+      store.setWorkflowStep('collecting_payment_details');
+      await this.speak(prompt);
+      return {
+        text: prompt,
+        intent: 'send_payment',
+        workflowState: 'collecting_payment_details',
+        suggestedQuickReplies: ['5 XLM', '10 XLM', 'Cancel'],
+      };
+    }
+
+    return await this.executePaymentPreparation(effectivePublicKey);
+  }
+
+  private async handleReviewStep(resolution: IntentResolutionResult): Promise<AIResponse> {
+    const store = useAIStore.getState();
+    const draft = this.contextManager.getDraft();
+
+    if (resolution.intent === 'confirm_payment') {
+      const prompt = say('openingAuth');
+      store.setWorkflowStep('awaiting_authorization');
+      // Already on the review screen: it starts authorization when the step changes
+      if (!this.currentScreen.startsWith('/send/confirm')) {
+        this.onNavigate?.({ pathname: '/send/confirm', params: { autoAuthorize: '1' } });
+      }
+      await this.speak(prompt);
+      return {
+        text: prompt,
+        intent: 'confirm_payment',
+        workflowState: 'awaiting_authorization',
+        suggestedQuickReplies: ['Cancel'],
+      };
+    }
+
+    if (resolution.intent === 'affirm' || resolution.intent === 'confirm_choice') {
+      const prompt = say('needExactWords');
+      await this.speak(prompt);
+      return {
+        text: prompt,
+        intent: 'affirm',
+        workflowState: 'awaiting_review',
+        suggestedQuickReplies: ['Confirm Payment', 'Cancel'],
+      };
+    }
+
+    const review = ProactiveGuidance.formatReviewSummary(draft);
+    await this.speak(review);
+    return {
+      text: review,
+      intent: 'send_payment',
+      workflowState: 'awaiting_review',
+      suggestedQuickReplies: ['Confirm Payment', 'Cancel'],
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Offline deterministic intents
+  // ---------------------------------------------------------------------------
+
+  private async handleOfflineIntent(
+    resolution: IntentResolutionResult,
+    input: string,
+    effectivePublicKey: string | null | undefined,
+    currentStep: string
+  ): Promise<AIResponse> {
+    switch (resolution.intent) {
+      case 'create_wallet':
+        return await this.createWalletByVoice(effectivePublicKey);
+
+      case 'enable_usdc': {
+        if (!effectivePublicKey) {
+          return await this.speakAndReturn(
+            'You need a wallet before you can add USDC. Say create a wallet to get started.',
+            'enable_usdc',
+            ['Create Wallet']
+          );
+        }
+        this.onNavigate?.('/wallet?setup=usdc');
+        return await this.speakAndReturn(
+          'Opening USDC setup on your wallet screen. Adding USDC needs a one-time trustline, which locks 0 point 5 XLM as a reserve. Double tap Enable USDC and confirm with your fingerprint or PIN.',
+          'enable_usdc'
+        );
+      }
+
+      case 'scan_qr': {
+        const forContact = resolution.entities.scanPurpose === 'contact';
+        this.onNavigate?.(
+          forContact ? { pathname: '/send/scan', params: { purpose: 'contact' } } : '/send/scan'
+        );
+        return await this.speakAndReturn(
+          `Opening the QR code scanner${forContact ? ' to save a contact' : ''}. Hold your phone about 20 centimeters from the code and move it slowly. I will vibrate and speak as soon as I find it.`,
+          'scan_qr'
+        );
+      }
+
+      case 'navigate': {
+        const screen = resolution.entities.screen || 'wallet';
+        const toolResult = await ToolDispatcher.executeToolCall({
+          id: `call-nav-${Date.now()}`,
+          name: 'navigateToScreen',
+          parameters: { screen },
+        });
+        const outcome = await this.handleToolCall(
+          { id: 'nav', name: 'navigateToScreen', parameters: { screen } },
+          toolResult,
+          input,
+          effectivePublicKey
+        );
+        return await this.speakAndReturn(outcome.text || 'Done.', 'navigate', [
+          'Check Balance',
+          'Send XLM',
+          'Home',
+        ]);
+      }
+
+      case 'check_balance': {
+        if (!effectivePublicKey) {
+          return await this.speakAndReturn(
+            say('noWallet'),
+            'check_balance',
+            ['Create Wallet']
+          );
+        }
+        const call: AIToolCall = { id: `call-${Date.now()}`, name: 'getBalances', parameters: {} };
+        const toolResult = await ToolDispatcher.executeToolCall(call, effectivePublicKey);
+        const outcome = await this.handleToolCall(call, toolResult, input, effectivePublicKey);
+        return await this.deliver(outcome, 'check_balance', ['Send XLM', 'My Address', 'History']);
+      }
+
+      case 'receive_funds':
+      case 'list_contacts':
+      case 'view_history': {
+        const name =
+          resolution.intent === 'receive_funds'
+            ? 'getReceivingAddress'
+            : resolution.intent === 'list_contacts'
+              ? 'listContacts'
+              : 'getTransactionHistory';
+        const call: AIToolCall = {
+          id: `call-${Date.now()}`,
+          name,
+          parameters: name === 'getTransactionHistory' ? { limit: 3 } : {},
+        };
+        const toolResult = await ToolDispatcher.executeToolCall(call, effectivePublicKey);
+        const outcome = await this.handleToolCall(call, toolResult, input, effectivePublicKey);
+        return await this.deliver(outcome, resolution.intent, ['Check Balance', 'Send XLM']);
+      }
+
+      case 'send_payment': {
+        this.contextManager.startPaymentWorkflow(resolution.entities);
+        return await this.continuePaymentDraft(effectivePublicKey);
+      }
+
+      case 'greeting':
+        return await this.speakAndReturn(
+          say('greeting'),
+          'greeting',
+          ['Check Balance', 'Send XLM', 'My Address']
+        );
+
+      case 'help':
+        return await this.speakAndReturn(this.getScreenGuidance(effectivePublicKey), 'help', [
+          'Check Balance',
+          'Send XLM',
+          'My Address',
+          'Contacts',
+        ]);
+
+      default: {
+        const provider = ProviderFactory.getInstance().getProvider();
+        const aiContext = this.buildAIContext(effectivePublicKey, currentStep);
+        const aiResponse = await provider.generateResponse(
+          this.contextManager.getTurns(),
+          WALLET_TOOLS,
+          aiContext
+        );
+        if (aiResponse.isOfflineFallback) {
+          return await this.speakAndReturn(this.getScreenGuidance(effectivePublicKey), 'help', [
+            'Check Balance',
+            'Open Wallet',
+            'Help',
+          ]);
+        }
+        return await this.executeAIResponse(aiResponse, input, effectivePublicKey);
+      }
+    }
+  }
+
   /**
-   * Helper to prepare an unsigned payment draft and present it for explicit review.
+   * Saving contacts without dictating addresses, and sharing receipts.
+   * Returns null when the input is not one of these commands.
+   */
+  private async handleContactAndReceiptIntents(
+    resolution: IntentResolutionResult,
+    input: string,
+    effectivePublicKey: string | null | undefined
+  ): Promise<AIResponse | null> {
+    const e = resolution.entities;
+
+    if (resolution.intent === 'save_recent_contact') {
+      const who = e.contactDirection === 'outgoing' ? 'recipient' : 'sender';
+      if (!e.contactName) {
+        return await this.speakAndReturn(
+          `What name should I use? Say, save ${who} as, followed by their name.`,
+          'save_recent_contact'
+        );
+      }
+      const call: AIToolCall = {
+        id: `call-save-${Date.now()}`,
+        name: 'saveRecentContact',
+        parameters: { name: e.contactName, which: who },
+      };
+      const result = await ToolDispatcher.executeToolCall(call, effectivePublicKey);
+      const outcome = await this.handleToolCall(call, result, input, effectivePublicKey);
+      return await this.speakAndReturn(outcome.text || 'Done.', 'save_recent_contact', [
+        'List Contacts',
+        'Send XLM',
+      ]);
+    }
+
+    if (resolution.intent === 'add_contact') {
+      if (!e.contactAddress) {
+        this.onNavigate?.('/contacts');
+        return await this.speakAndReturn(
+          'Opening contacts. The easiest way is to scan their QR code, or say: add contact, their name, then their federation address, like amina star example dot com. After someone pays you, you can also say: save sender as, and their name.',
+          'add_contact',
+          ['Scan Contact QR', 'Save Last Sender']
+        );
+      }
+      if (!e.contactName) {
+        return await this.speakAndReturn(
+          'I heard the address, but not a name. Say: add contact, the name, then the address.',
+          'add_contact'
+        );
+      }
+      const call: AIToolCall = {
+        id: `call-add-${Date.now()}`,
+        name: 'addContact',
+        parameters: { name: e.contactName, address: e.contactAddress },
+      };
+      const result = await ToolDispatcher.executeToolCall(call, effectivePublicKey);
+      const outcome = await this.handleToolCall(call, result, input, effectivePublicKey);
+      return await this.speakAndReturn(outcome.text || 'Done.', 'add_contact', [
+        'List Contacts',
+        'Send XLM',
+      ]);
+    }
+
+    if (resolution.intent === 'cash_out') {
+      if (!effectivePublicKey) {
+        return await this.speakAndReturn(say('noWallet'), 'cash_out', ['Create Wallet']);
+      }
+      this.onNavigate?.('/cashout');
+      return await this.speakAndReturn(
+        "Opening cash out. You can send between 1 and 10 USDC or XLM to Stellar's test provider, who pays it into a bank account. Choose the amount, then double tap Start Cash-Out.",
+        'cash_out'
+      );
+    }
+
+    if (resolution.intent === 'share_receipt') {
+      const call: AIToolCall = { id: `call-receipt-${Date.now()}`, name: 'shareReceipt', parameters: {} };
+      const result = await ToolDispatcher.executeToolCall(call, effectivePublicKey);
+      const outcome = await this.handleToolCall(call, result, input, effectivePublicKey);
+      if (outcome.response) return outcome.response;
+      return await this.speakAndReturn(outcome.text || 'Done.', 'share_receipt');
+    }
+
+    return null;
+  }
+
+  /** Offline "create a wallet" flow (never overwrites an existing wallet). */
+  private async createWalletByVoice(
+    effectivePublicKey: string | null | undefined
+  ): Promise<AIResponse> {
+    const existingKey = effectivePublicKey || (await WalletKeyStorage.getPublicKey());
+    if (existingKey) {
+      this.onNavigate?.('/wallet');
+      return await this.speakAndReturn(
+        `You already have a Stellar wallet on this device, ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(existingKey, 4)}. I did not create a new one, so your funds stay safe. Opening your wallet now.`,
+        'create_wallet',
+        ['Check Balance', 'Send XLM', 'My Address']
+      );
+    }
+
+    try {
+      const creation = await WalletCreationService.createWallet();
+      MnemonicHandoff.set(creation.mnemonic);
+
+      let fundingSuccess = false;
+      try {
+        const fundRes = await StellarTestnetFundingService.fundAccount(creation.publicKey);
+        fundingSuccess = Boolean(fundRes.success);
+      } catch {
+        // Funding can be retried from Settings if Friendbot is congested
+      }
+
+      const wStore = useWalletStore.getState();
+      wStore.setPublicKey(creation.publicKey);
+      wStore.setBackedUp(false);
+      if (fundingSuccess) {
+        wStore.setBalances([{ code: 'XLM', balance: '10000.0000000' }]);
+      }
+
+      this.onNavigate?.('/wallet/create');
+      return await this.speakAndReturn(
+        fundingSuccess
+          ? 'Congratulations! Your new Stellar wallet has been created and funded with 10,000 test XLM. I am opening your 24-word recovery phrase screen now so you can save and verify your backup.'
+          : 'Your new Stellar wallet has been created, but test funding did not go through yet. You can retry funding from Settings. I am opening your 24-word recovery phrase screen now so you can save your backup.',
+        'create_wallet',
+        ['Read My Phrase', 'Verify Backup']
+      );
+    } catch (err: unknown) {
+      if (err instanceof WalletExistsError) {
+        this.onNavigate?.('/wallet');
+        return await this.speakAndReturn(
+          'You already have a wallet on this device, so I did not create a new one. Opening your wallet now.',
+          'create_wallet'
+        );
+      }
+      return await this.speakAndReturn(
+        `Sorry, I could not create your wallet: ${err instanceof Error ? err.message : 'Unknown error'}. Please try again.`,
+        'create_wallet',
+        ['Try Again', 'Help']
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // AI tool execution
+  // ---------------------------------------------------------------------------
+
+  private buildAIContext(
+    effectivePublicKey: string | null | undefined,
+    workflowStep: string
+  ): Record<string, unknown> {
+    const wState = useWalletStore.getState();
+    return {
+      currentScreen: this.currentScreen,
+      hasWallet: Boolean(effectivePublicKey),
+      publicKeyPreview: effectivePublicKey
+        ? `${effectivePublicKey.slice(0, 4)}...${effectivePublicKey.slice(-4)}`
+        : null,
+      isBackedUp: wState.isBackedUp,
+      balances: wState.balances,
+      workflowStep,
+      language: LanguageService.get(),
+    };
+  }
+
+  private getScreenGuidance(effectivePublicKey: string | null | undefined): string {
+    if (this.currentScreen.includes('/wallet/create')) {
+      return 'You are on your 24-word recovery phrase screen. Say read my phrase to hear the words privately, four at a time, with headphones. When you have written them down, say verify backup.';
+    }
+    if (this.currentScreen.includes('/wallet/backup-verify')) {
+      return 'You are on backup verification. For each of the 3 questions, say option 1, 2, 3, or 4, or say the word itself. Say repeat to hear the options again.';
+    }
+    if (this.currentScreen.includes('/send/scan')) {
+      return 'You are on the QR code scanner. Hold your phone about 20 centimeters from the code and move it slowly. I will vibrate and speak when I find it.';
+    }
+    if (!effectivePublicKey) {
+      return 'You do not have an active wallet yet. Say create a wallet and I will generate and fund one on Stellar Testnet, or say open restore wallet to import an existing phrase.';
+    }
+    return say('helpGeneral');
+  }
+
+  /** Removes bulky or sensitive fields before a tool result is kept in AI history. */
+  private sanitizeToolResultForHistory(result: AIToolResult): string {
+    const payload = result.error ? { error: result.error } : result.result;
+    const json = JSON.stringify(payload ?? null, (key, value) =>
+      key === 'unsignedXdr' || key === 'signedXdr' ? undefined : value
+    );
+    return json.length > 1500 ? `${json.slice(0, 1500)}…` : json;
+  }
+
+  private async executeAIResponse(
+    aiResponse: AIResponse,
+    input: string,
+    effectivePublicKey: string | null | undefined
+  ): Promise<AIResponse> {
+    const toolCalls = (aiResponse.toolCalls || []).slice(0, MAX_TOOL_CALLS_PER_TURN);
+
+    if (toolCalls.length > 0) {
+      const spokenParts: string[] = [];
+      let anyPrivate = false;
+      let lastToolName = '';
+
+      for (const toolCall of toolCalls) {
+        lastToolName = toolCall.name;
+        const toolResult = await ToolDispatcher.executeToolCall(toolCall, effectivePublicKey);
+        this.contextManager.addTurn({
+          id: `tool-${Date.now()}-${toolCall.id}`,
+          role: 'tool',
+          content: this.sanitizeToolResultForHistory(toolResult),
+          toolCallId: toolCall.id,
+          toolName: toolCall.name,
+          timestamp: Date.now(),
+        });
+
+        const outcome = await this.handleToolCall(toolCall, toolResult, input, effectivePublicKey);
+        if (outcome.response) {
+          // A workflow step took over (and already spoke). Speak anything gathered before it.
+          return outcome.response;
+        }
+        if (outcome.text) spokenParts.push(outcome.text);
+        if (outcome.isPrivate) anyPrivate = true;
+      }
+
+      if (spokenParts.length > 0) {
+        return await this.deliver(
+          { text: spokenParts.join(' '), isPrivate: anyPrivate },
+          aiResponse.intent || (lastToolName as AIIntent) || 'general_query',
+          ['Check Balance', 'Send XLM', 'My Address']
+        );
+      }
+    }
+
+    let responseText = aiResponse.text;
+    if (!responseText || responseText === 'Executing request...') {
+      responseText = this.getScreenGuidance(effectivePublicKey);
+    }
+    await this.speak(responseText);
+    return {
+      text: responseText,
+      intent: aiResponse.intent || 'general_query',
+      suggestedQuickReplies: aiResponse.suggestedQuickReplies || ['Check Balance', 'Send XLM', 'Help'],
+    };
+  }
+
+  /**
+   * Turns a tool result into spoken text, or hands off to a workflow step
+   * (payment drafts, contact selection, recovery phrase readout).
+   */
+  private async handleToolCall(
+    toolCall: AIToolCall,
+    toolResult: AIToolResult,
+    input: string,
+    effectivePublicKey: string | null | undefined
+  ): Promise<ToolHandlingOutcome> {
+    const store = useAIStore.getState();
+    const err = toolResult.error;
+
+    switch (toolCall.name) {
+      case 'createWallet': {
+        if (err) {
+          if (err.includes('WALLET_EXISTS')) {
+            this.onNavigate?.('/wallet');
+            return {
+              text: 'You already have a wallet on this device, so I did not create a new one. Your funds are safe. Opening your wallet.',
+            };
+          }
+          return { text: `Sorry, I could not create your wallet: ${err}. Please try again.` };
+        }
+        const res = toolResult.result as { funded?: boolean };
+        this.onNavigate?.('/wallet/create');
+        return {
+          text: res.funded
+            ? 'Congratulations! Your new Stellar wallet has been created and funded with 10,000 test XLM. I am opening your 24-word recovery phrase screen now so you can save and verify your backup.'
+            : 'Your new Stellar wallet has been created, but test funding did not go through yet. You can retry funding from Settings. I am opening your recovery phrase screen now.',
+        };
+      }
+
+      case 'getBalances': {
+        if (err) {
+          return {
+            text: effectivePublicKey
+              ? `I could not reach Stellar Testnet right now: ${err}. Please check your internet connection and try again.`
+              : 'You do not have an active wallet yet. Say create a wallet and I will set one up and fund it for you right away.',
+          };
+        }
+        const balances = toolResult.result as {
+          nativeBalance: string;
+          availableNativeBalance: string;
+          assetBalances?: { assetCode: string; balance: string }[];
+        };
+        const assets = (balances.assetBalances || [])
+          .map((a) => ProactiveGuidance.formatAmountForSpeech(a.balance, a.assetCode))
+          .join(', and ');
+        return {
+          isPrivate: true,
+          text: say('balance', {
+            total: ProactiveGuidance.formatAmountForSpeech(balances.nativeBalance, 'XLM'),
+            available: ProactiveGuidance.formatAmountForSpeech(balances.availableNativeBalance, 'XLM'),
+            assets: assets ? say('balanceAssets', { list: assets }) : '',
+          }),
+        };
+      }
+
+      case 'getReceivingAddress': {
+        if (err) {
+          return {
+            text: effectivePublicKey
+              ? `Could not fetch your address: ${err}`
+              : 'You need a wallet before you can receive funds. Say create a wallet to get started.',
+          };
+        }
+        const data = toolResult.result as { publicKey: string };
+        this.onNavigate?.('/receive');
+        return {
+          text: `Your Stellar receiving address starts with ${ProactiveGuidance.formatAddressForSpeech(data.publicKey)}. I am opening the receive screen, where you can share it or show its QR code.`,
+        };
+      }
+
+      case 'listContacts': {
+        if (err) return { text: `Could not load your contacts: ${err}` };
+        const data = toolResult.result as { contacts: { name: string }[]; count: number };
+        return {
+          text:
+            data.count === 0
+              ? 'You do not have any saved contacts yet. Say open contacts to add one.'
+              : `You have ${data.count} saved contact${data.count === 1 ? '' : 's'}: ${data.contacts.map((c) => c.name).join(', ')}.`,
+        };
+      }
+
+      case 'getTransactionHistory': {
+        if (err) return { text: `Could not load your transaction history: ${err}` };
+        const data = toolResult.result as {
+          history: { type: string; direction?: string; amount?: string; assetCode?: string }[];
+          count: number;
+        };
+        if (data.count === 0) {
+          return { text: 'No recent transactions found on Stellar Testnet for your account yet.' };
+        }
+        const summary = data.history
+          .slice(0, 5)
+          .map((tx, idx) => `${idx + 1}: ${ProactiveGuidance.formatHistoryItemForSpeech(tx)}`)
+          .join('. ');
+        return { text: `Your recent activity. ${summary}.`, isPrivate: true };
+      }
+
+      case 'preparePayment': {
+        const params = (toolCall.parameters || {}) as Record<string, string>;
+        const parsed = IntentResolver.resolve(input).entities;
+        this.contextManager.startPaymentWorkflow({
+          recipient: params.recipient || parsed.recipient,
+          amount: params.amount || parsed.amount,
+          asset: (params.assetCode || parsed.asset || 'XLM').toUpperCase() as 'XLM' | 'USDC',
+          memo: params.memo || parsed.memo,
+        });
+        return { response: await this.continuePaymentDraft(effectivePublicKey) };
+      }
+
+      case 'findContact': {
+        if (err) return { text: `Could not search your contacts: ${err}` };
+        const query = String(toolCall.parameters?.query || '');
+        const data = toolResult.result as {
+          matches: { id: string; name: string; address: string }[];
+        };
+        const matches = data.matches || [];
+        if (matches.length === 1) {
+          const paymentEntities = IntentResolver.resolve(input).entities;
+          this.contextManager.startPaymentWorkflow({
+            recipient: matches[0].address,
+            recipientName: matches[0].name,
+            amount: paymentEntities.amount,
+            asset: paymentEntities.asset || 'XLM',
+          });
+          if (paymentEntities.amount) {
+            return { response: await this.executePaymentPreparation(effectivePublicKey) };
+          }
+          const prompt = `Selected ${matches[0].name}, address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(matches[0].address, 4)}. How much would you like to send?`;
+          store.setWorkflowStep('collecting_payment_details');
+          await this.speak(prompt);
+          return {
+            response: {
+              text: prompt,
+              intent: 'send_payment',
+              workflowState: 'collecting_payment_details',
+              suggestedQuickReplies: ['5 XLM', '10 XLM', 'Cancel'],
+            },
+          };
+        }
+        if (matches.length > 1) {
+          const candidates = matches.map((c, i) => ({
+            id: c.id,
+            name: c.name,
+            address: c.address,
+            index: i + 1,
+          }));
+          this.contextManager.startPaymentWorkflow({
+            amount: IntentResolver.resolve(input).entities.amount,
+          });
+          this.contextManager.setDisambiguation(candidates);
+          store.setWorkflowStep('disambiguating_recipient');
+          const prompt = ProactiveGuidance.formatDisambiguationPrompt(candidates);
+          await this.speak(prompt);
+          return {
+            response: { text: prompt, intent: 'send_payment', workflowState: 'disambiguating_recipient' },
+          };
+        }
+        return {
+          text: `No contact found matching ${query}. You can say their federation address, scan their QR code, or say open contacts to add them.`,
+        };
+      }
+
+      case 'addContact': {
+        if (err) return { text: `I could not save that contact: ${err}` };
+        const contact = (toolResult.result as { contact?: { name: string; address: string } }).contact;
+        return contact
+          ? {
+              text: `Saved contact ${contact.name}, with address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(contact.address, 4)}.`,
+            }
+          : { text: 'Contact saved.' };
+      }
+
+      case 'saveRecentContact': {
+        if (err) return { text: `I could not save that contact: ${err}` };
+        const saved = toolResult.result as { contact: { name: string; address: string } };
+        return {
+          text: `Saved ${saved.contact.name}, with address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(saved.contact.address, 4)}. Next time just say: send 5 XLM to ${saved.contact.name}.`,
+        };
+      }
+
+      case 'shareReceipt': {
+        if (err) return { text: `I could not make a receipt: ${err}` };
+        const { receipt } = toolResult.result as { receipt: ReceiptData };
+        const intro = `Opening the share menu with your receipt for ${ReceiptService.describeForSpeech(receipt)}. Choose WhatsApp, messages, or another app.`;
+        await this.speak(intro);
+        try {
+          await ReceiptService.share(receipt);
+        } catch {
+          return { text: 'I could not open the share menu on this phone.' };
+        }
+        return { response: { text: intro, intent: 'share_receipt' } };
+      }
+
+      case 'getNetworkStatus':
+        return {
+          text: err
+            ? `I could not reach Stellar Testnet: ${err}.`
+            : 'The Stellar Testnet is online and connected to SONORA.',
+        };
+
+      case 'navigateToScreen': {
+        if (err) return { text: `Could not open that screen: ${err}` };
+        const navData = toolResult.result as { route: string; label: string };
+        this.onNavigate?.(navData.route);
+        return { text: `Opening your ${navData.label} screen.` };
+      }
+
+      case 'updateSpeechSpeed':
+      case 'updateUserPreference': {
+        if (err) return { text: `I could not change that setting: ${err}` };
+        const result = toolResult.result as { speechRate?: number; key?: string; value?: unknown };
+        const speed = result.speechRate ?? (result.key === 'speechRate' ? Number(result.value) : undefined);
+        if (speed) {
+          store.setSpeechSpeed(speed);
+          return { text: `Speech speed set to ${speed > 1 ? 'faster' : speed < 1 ? 'slower' : 'normal'}.` };
+        }
+        return { text: 'Setting updated.' };
+      }
+
+      case 'getSupportedAssets':
+        return {
+          text: 'SONORA supports native XLM and USDC on Stellar Testnet. To receive USDC, say enable USDC first.',
+        };
+
+      case 'getSecurityStatus': {
+        if (err) return { text: `I could not check device security: ${err}` };
+        const sec = toolResult.result as { biometryType: string; enrolled: boolean };
+        return {
+          text: `Your recovery phrase and keys are encrypted in the device keystore. ${
+            sec.enrolled
+              ? `Payments are protected by ${sec.biometryType || 'your device lock'}.`
+              : 'No fingerprint is enrolled; payments will ask for your device PIN, so make sure a screen lock is set.'
+          }`,
+        };
+      }
+
+      case 'createPaymentRequest': {
+        if (err) return { text: `I could not create a payment request: ${err}` };
+        const req = toolResult.result as { amount?: string; assetCode?: string };
+        this.onNavigate?.('/receive');
+        return {
+          text: req.amount
+            ? `I created a payment request for ${ProactiveGuidance.formatExactAmountForSpeech(req.amount, req.assetCode || 'XLM')}. Opening the receive screen so you can share it.`
+            : 'Opening the receive screen so you can share your payment request.',
+        };
+      }
+
+      case 'repeatLastResponse': {
+        const last = this.contextManager.getLastSpokenText() || 'There is nothing to repeat.';
+        return { text: last };
+      }
+
+      case 'getContextualHelp':
+        return { text: this.getScreenGuidance(effectivePublicKey) };
+
+      case 'readRecoveryPhrase': {
+        if (!VoiceBackupService.hasActivePhraseSession()) {
+          // Never pass the phrase through navigation. The screen authenticates and loads it.
+          this.onNavigate?.('/wallet/create');
+          return {
+            text: 'Opening your recovery phrase screen. Please confirm with your fingerprint or PIN, then say read my phrase. Use headphones if anyone is nearby.',
+          };
+        }
+        const phraseSpeech = await VoiceBackupService.unlockAndReadFirstGroup();
+        await this.speak(phraseSpeech, { redactFromAIHistory: true });
+        return {
+          response: {
+            text: '[Private recovery phrase spoken securely]',
+            intent: 'general_query',
+            suggestedQuickReplies: ['Next', 'Repeat', 'Verify Backup'],
+          },
+        };
+      }
+
+      default:
+        if (err) return { text: `Sorry, that did not work: ${err}` };
+        return {};
+    }
+  }
+
+  /**
+   * Prepares an unsigned payment draft and presents it for explicit review.
    */
   private async executePaymentPreparation(
     activePublicKey?: string | null
   ): Promise<AIResponse> {
     const store = useAIStore.getState();
     const draft = this.contextManager.getDraft();
+    const generation = this.workflowGeneration;
 
     const toolResult = await ToolDispatcher.executeToolCall(
       {
@@ -671,16 +1153,35 @@ export class SonoraAIOrchestrator {
       activePublicKey
     );
 
+    // The user cancelled while we were preparing: drop the result silently
+    if (generation !== this.workflowGeneration) {
+      useTransactionStore.getState().clearTransaction();
+      return { text: '', intent: 'cancel' };
+    }
+
     if (toolResult.error) {
-      this.contextManager.reset();
-      store.setWorkflowStep('idle');
-      store.setActiveDraft(null);
-      const errorSpeech = `Could not prepare payment: ${toolResult.error}`;
+      const noWallet = /no active wallet/i.test(toolResult.error);
+      if (noWallet) {
+        this.contextManager.reset();
+        store.setWorkflowStep('idle');
+        store.setActiveDraft(null);
+        return await this.speakAndReturn(
+          'You need a wallet before you can send payments. Say create a wallet to get started.',
+          'send_payment',
+          ['Create Wallet']
+        );
+      }
+
+      // Keep the draft so the user can fix just the part that failed
+      store.setWorkflowStep('collecting_payment_details');
+      store.setActiveDraft(this.contextManager.getDraft());
+      const errorSpeech = say('prepFailed', { error: toolResult.error });
       await this.speak(errorSpeech);
       return {
         text: errorSpeech,
         intent: 'send_payment',
-        suggestedQuickReplies: ['Try Again', 'Check Balance'],
+        workflowState: 'collecting_payment_details',
+        suggestedQuickReplies: ['Try Again', 'Check Balance', 'Cancel'],
       };
     }
 
@@ -695,32 +1196,28 @@ export class SonoraAIOrchestrator {
       memo?: string;
       transactionHash?: string;
       unsignedXdr?: string;
+      isFirstTimeRecipient?: boolean;
     };
 
-    // If ambiguous contacts were found
     if (resultData.status === 'AMBIGUOUS_RECIPIENT' && resultData.candidates) {
       this.contextManager.setDisambiguation(resultData.candidates);
       store.setWorkflowStep('disambiguating_recipient');
       store.setActiveDraft(this.contextManager.getDraft());
       const prompt = ProactiveGuidance.formatDisambiguationPrompt(resultData.candidates);
       await this.speak(prompt);
-      return {
-        text: prompt,
-        intent: 'send_payment',
-        workflowState: 'disambiguating_recipient',
-      };
+      return { text: prompt, intent: 'send_payment', workflowState: 'disambiguating_recipient' };
     }
 
-    // Unsigned draft prepared successfully: transition to awaiting_review
     const preparedDraft: PaymentDraftContext = {
       recipient: resultData.recipient,
       recipientName: resultData.recipientName || draft.recipientName,
       amount: resultData.amount,
       asset: resultData.assetCode,
       fee: resultData.fee,
-      memo: resultData.memo,
+      memo: resultData.memo || undefined,
       transactionHash: resultData.transactionHash,
       unsignedXdr: resultData.unsignedXdr,
+      isFirstTimeRecipient: resultData.isFirstTimeRecipient,
     };
 
     this.contextManager.setAwaitingReview(preparedDraft);
@@ -734,40 +1231,115 @@ export class SonoraAIOrchestrator {
       text: reviewSpokenText,
       intent: 'send_payment',
       workflowState: 'awaiting_review',
-      suggestedQuickReplies: ['Confirm', 'Cancel'],
+      suggestedQuickReplies: ['Confirm Payment', 'Cancel'],
     };
   }
 
-  private async speak(text: string): Promise<void> {
-    const store = useAIStore.getState();
-    this.contextManager.setLastSpokenText(text);
-    store.setLastSpokenMessage(text);
-    store.setAssistantState('speaking');
+  // ---------------------------------------------------------------------------
+  // Speech
+  // ---------------------------------------------------------------------------
 
-    const assistantTurn: ConversationTurn = {
+  /** Speaks an outcome, honouring Settings › Speak money aloud for money details. */
+  private async deliver(
+    outcome: ToolHandlingOutcome,
+    intent: AIIntent,
+    quickReplies: string[]
+  ): Promise<AIResponse> {
+    const text = outcome.text || '';
+    if (!outcome.isPrivate || !text) {
+      return await this.speakAndReturn(text || 'Done.', intent, quickReplies);
+    }
+    const mode = VoicePrefs.get().speakMoney;
+    if (mode === 'screen') {
+      return await this.showOnScreenOnly(text, intent);
+    }
+    if (mode === 'ask') {
+      this.pendingPrivateText = text;
+      await this.speak(PRIVACY_QUESTION);
+      return { text: PRIVACY_QUESTION, intent, suggestedQuickReplies: ['Read aloud', 'Screen only'] };
+    }
+    return await this.speakAndReturn(text, intent, quickReplies);
+  }
+
+  /** Shows money details in the conversation card without saying the amounts. */
+  private async showOnScreenOnly(text: string, intent: AIIntent): Promise<AIResponse> {
+    const store = useAIStore.getState();
+    const turn: ConversationTurn = {
       id: `turn-assistant-${Date.now()}`,
       role: 'assistant',
       content: text,
       timestamp: Date.now(),
     };
-    this.contextManager.addTurn(assistantTurn);
-    store.addMessage(assistantTurn);
+    this.contextManager.addTurn(turn);
+    store.addMessage(turn);
+    store.setLastSpokenMessage(text);
+    const spoken = 'It is on your screen, and I did not read it aloud.';
+    await TTSService.speak(spoken, { rate: store.speechSpeed });
+    return { text, intent, suggestedQuickReplies: ['Read aloud', 'Send XLM'] };
+  }
+
+  private async speakAndReturn(
+    text: string,
+    intent: AIIntent,
+    suggestedQuickReplies: string[] = ['Check Balance', 'Send XLM', 'Help']
+  ): Promise<AIResponse> {
+    await this.speak(text);
+    return { text, intent, suggestedQuickReplies };
+  }
+
+  public async speakGuidance(
+    text: string,
+    options?: { redactFromAIHistory?: boolean }
+  ): Promise<void> {
+    await this.speak(text, options);
+  }
+
+  /**
+   * Speaks through the shared TTS pipeline. Resolves when speech has finished.
+   * The VoiceLoop pauses the microphone automatically while SONORA speaks.
+   */
+  private async speak(
+    text: string,
+    options?: { redactFromAIHistory?: boolean; skipHistory?: boolean }
+  ): Promise<void> {
+    if (!text) return;
+    const store = useAIStore.getState();
+    const safeDisplayText = options?.redactFromAIHistory
+      ? 'Private recovery guidance spoken aloud securely.'
+      : text;
+    if (!options?.redactFromAIHistory) {
+      this.contextManager.setLastSpokenText(text);
+    }
+    store.setLastSpokenMessage(safeDisplayText);
+    store.setAssistantState('speaking');
+
+    if (!options?.redactFromAIHistory && !options?.skipHistory) {
+      const assistantTurn: ConversationTurn = {
+        id: `turn-assistant-${Date.now()}`,
+        role: 'assistant',
+        content: text,
+        timestamp: Date.now(),
+      };
+      this.contextManager.addTurn(assistantTurn);
+      store.addMessage(assistantTurn);
+    }
 
     try {
-      await TTSService.speak(text, {
-        rate: store.speechSpeed,
-        onDone: () => {
-          store.setAssistantState('idle');
-          if (this.onSpeakingDone) {
-            this.onSpeakingDone();
-          }
-        },
-        onError: () => {
-          store.setAssistantState('idle');
-        },
-      });
-    } catch {
-      store.setAssistantState('idle');
+      await TTSService.speak(text, { rate: store.speechSpeed });
+    } finally {
+      if (useAIStore.getState().assistantState === 'speaking') {
+        useAIStore.getState().setAssistantState('idle');
+      }
+    }
+  }
+
+  /** Restores persisted voice preferences (speech speed, language) at app start. */
+  public static async restorePreferences(): Promise<void> {
+    await LanguageService.restore().catch(() => {});
+    const speed = await LocalPreferencesService.getPreference<number>(PREFERENCE_KEYS.speechRate, 1.0);
+    if (typeof speed === 'number' && speed >= 0.5 && speed <= 2.0) {
+      useAIStore.getState().setSpeechSpeed(speed);
+      TTSService.setDefaultRate(speed);
     }
   }
 }

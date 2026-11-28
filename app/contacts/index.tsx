@@ -1,37 +1,60 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ActivityIndicator, Alert, Pressable, StyleSheet, TextInput, View } from 'react-native';
+import { router, useLocalSearchParams } from 'expo-router';
+import * as Clipboard from 'expo-clipboard';
 import {
-  StyleSheet,
-  View,
-  ScrollView,
-  TextInput,
-  Alert,
-  ActivityIndicator,
-} from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { router } from 'expo-router';
-import { AccessibleButton } from '../../src/components/common/AccessibleButton';
-import { AccessibleText } from '../../src/components/common/AccessibleText';
-import { Card } from '../../src/components/common/Card';
+  Screen,
+  ScreenHeader,
+  SText,
+  Notice,
+  AskSonoraButton,
+  BottomTabBar,
+} from '../../src/components/sonora/Primitives';
+import { Button } from '../../src/components/sonora/Button';
+import { Icon } from '../../src/components/sonora/Icon';
+import { askSonora } from '../../src/components/sonora/askSonora';
 import { ScreenReaderAnnouncement } from '../../src/components/accessibility/ScreenReaderAnnouncement';
 import { ContactService, Contact } from '../../src/services/contacts/contactService';
 import { HapticsService } from '../../src/services/device/haptics';
+import { TTSService } from '../../src/services/speech/tts';
+import { ProactiveGuidance } from '../../src/services/ai/proactiveGuidance';
+import { useWalletStore } from '../../src/store/walletStore';
+import { StellarTransactionHistoryService } from '../../src/services/stellar/stellarTransactionHistoryService';
 import { colors } from '../../src/theme/colors';
-import { spacing } from '../../src/theme/spacing';
 
+function initials(name: string): string {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]!.toUpperCase())
+    .join('');
+}
+
+/** 32 Contacts */
 export default function ContactsScreen() {
-  const [contacts, setContacts] = useState<Contact[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [nameInput, setNameInput] = useState<string>('');
-  const [addressInput, setAddressInput] = useState<string>('');
-  const [isAdding, setIsAdding] = useState<boolean>(false);
-  const [announcement, setAnnouncement] = useState<string>('');
-  const [formError, setFormError] = useState<string | null>(null);
+  // Arriving from the QR scanner with an address already read
+  const params = useLocalSearchParams<{ address?: string; fromScan?: string }>();
+  const scannedAddress = params.fromScan === '1' && params.address ? params.address : '';
+  const publicKey = useWalletStore((st) => st.publicKey);
 
-  const loadContacts = useCallback(async () => {
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [query, setQuery] = useState('');
+  const [adding, setAdding] = useState(Boolean(scannedAddress));
+  const [nameInput, setNameInput] = useState('');
+  const [addressInput, setAddressInput] = useState(scannedAddress);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isFindingSender, setIsFindingSender] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [announcement, setAnnouncement] = useState(
+    scannedAddress ? 'Address filled in from the QR code. Type the name, then double tap Save contact.' : ''
+  );
+
+  const load = useCallback(async () => {
+    setIsLoading(true);
     try {
-      setIsLoading(true);
-      const list = await ContactService.getContacts();
-      setContacts(list);
+      setContacts(await ContactService.getContacts());
     } catch {
       setAnnouncement('Could not load contacts.');
     } finally {
@@ -40,284 +63,339 @@ export default function ContactsScreen() {
   }, []);
 
   useEffect(() => {
-    let isMounted = true;
-    Promise.resolve().then(() => {
-      if (isMounted) loadContacts();
-    });
+    let mounted = true;
+    ContactService.getContacts()
+      .then((list) => {
+        if (mounted) setContacts(list);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (mounted) setIsLoading(false);
+      });
     return () => {
-      isMounted = false;
+      mounted = false;
     };
-  }, [loadContacts]);
+  }, []);
 
-  const handleAddContact = async () => {
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return contacts;
+    return contacts.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.address.slice(-4).toLowerCase() === q ||
+        (c.federationAddress ?? '').toLowerCase().includes(q)
+    );
+  }, [contacts, query]);
+
+  const speak = async (msg: string) => {
+    setAnnouncement(msg);
+    await TTSService.speak(msg);
+  };
+
+  const save = async () => {
     setFormError(null);
-    if (!nameInput.trim()) {
-      setFormError('Please enter a contact name.');
-      return;
-    }
-    if (!addressInput.trim()) {
-      setFormError('Please enter a Stellar address.');
-      return;
-    }
-
+    if (!nameInput.trim()) return setFormError('Please enter a name.');
+    if (!addressInput.trim()) return setFormError('Please enter, scan or fill in an address.');
+    setIsSaving(true);
     try {
-      setIsAdding(true);
-      const added = await ContactService.addContact(nameInput, addressInput);
+      const added = await ContactService.addContactFromInput(nameInput, addressInput);
       await HapticsService.notificationSuccess();
-      setAnnouncement(`Contact ${added.name} successfully added.`);
       setNameInput('');
       setAddressInput('');
-      await loadContacts();
-    } catch (err: unknown) {
+      setAdding(false);
+      await load();
+      await speak(
+        `Saved ${added.name}, address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(added.address, 4)}. You can now say: send 5 XLM to ${added.name}.`
+      );
+    } catch (err) {
       await HapticsService.notificationError();
-      const msg = err instanceof Error ? err.message : 'Failed to add contact';
+      const msg = err instanceof Error ? err.message : 'Failed to save contact.';
       setFormError(msg);
-      setAnnouncement(`Error adding contact: ${msg}`);
+      await speak(`Could not save the contact. ${msg}`);
     } finally {
-      setIsAdding(false);
+      setIsSaving(false);
     }
   };
 
-  const handleDelete = (contact: Contact) => {
-    Alert.alert(
-      'Delete Contact',
-      `Are you sure you want to delete ${contact.name}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            await ContactService.deleteContact(contact.id);
-            await HapticsService.impactLight();
-            setAnnouncement(`Deleted ${contact.name}.`);
-            await loadContacts();
-          },
+  const fillLastSender = async () => {
+    if (!publicKey) return setFormError('Create or restore a wallet first.');
+    setIsFindingSender(true);
+    try {
+      const page = await StellarTransactionHistoryService.getAccountPaymentHistory(publicKey, { limit: 20 });
+      const last = page.items.find((i) => i.direction === 'incoming');
+      if (!last) {
+        setFormError('No one has paid this wallet yet.');
+        await speak('No one has paid this wallet yet.');
+        return;
+      }
+      setAddressInput(last.counterparty);
+      setFormError(null);
+      await speak(
+        `Filled in the last sender, address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(last.counterparty, 4)}. Now type their name and double tap Save contact.`
+      );
+    } catch {
+      setFormError('Could not load your recent payments.');
+    } finally {
+      setIsFindingSender(false);
+    }
+  };
+
+  const pay = (c: Contact) => {
+    void HapticsService.selection();
+    router.push({ pathname: '/send', params: { recipient: c.address, label: c.name, fromContact: '1' } });
+  };
+
+  const more = (c: Contact) => {
+    Alert.alert(c.name, `Address ending in ${c.address.slice(-4)}`, [
+      {
+        text: 'Copy address',
+        onPress: async () => {
+          await Clipboard.setStringAsync(c.address);
+          await speak('Address copied.');
         },
-      ]
-    );
+      },
+      {
+        text: 'Delete contact',
+        style: 'destructive',
+        onPress: async () => {
+          await ContactService.deleteContact(c.id);
+          await HapticsService.impactLight();
+          await load();
+          await speak(`Deleted ${c.name}.`);
+        },
+      },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
   };
 
   return (
-    <SafeAreaView style={styles.safeArea}>
+    <Screen
+      footer={
+        <>
+          <View style={styles.askWrap}>
+            <AskSonoraButton label="“Add Daniel as a contact”" onPress={() => void askSonora()} />
+          </View>
+          <BottomTabBar />
+        </>
+      }
+    >
       <ScreenReaderAnnouncement message={announcement} />
-      <ScrollView contentContainerStyle={styles.container}>
-        {/* Header */}
-        <View style={styles.header}>
-          <AccessibleButton
-            label="← Back to Home"
-            accessibilityHint="Navigates back to the main voice screen"
-            variant="secondary"
-            onPress={() => router.back()}
-            style={styles.backBtn}
+      <ScreenHeader
+        title="Your contacts."
+        backLabel="Back to assistant"
+        right={
+          <Button
+            label={adding ? 'Close' : 'Add'}
+            icon={adding ? 'x' : 'plus'}
+            size="compact"
+            variant={adding ? 'secondary' : 'primary'}
+            accessibilityLabel={adding ? 'Close add contact' : 'Add a contact'}
+            onPress={() => setAdding((v) => !v)}
+            style={styles.addBtn}
           />
-          <AccessibleText variant="title" style={styles.title}>
-            Verified Contacts
-          </AccessibleText>
-          <AccessibleText variant="body" style={styles.subtitle}>
-            Saved nicknames linked to validated Stellar addresses for voice identification.
-          </AccessibleText>
-        </View>
+        }
+      />
 
-        {/* Add Contact Card */}
-        <Card style={styles.card}>
-          <AccessibleText variant="label" style={styles.cardTitle}>
-            ADD NEW CONTACT
-          </AccessibleText>
-
-          <AccessibleText variant="caption" style={styles.inputLabel}>
-            Contact Nickname or Name
-          </AccessibleText>
+      {adding ? (
+        <View accessibilityLabel="Add a contact" style={styles.addCard}>
+          <SText size={14} weight="600">
+            Name
+          </SText>
           <TextInput
-            style={styles.input}
-            placeholder="e.g. Amina or David Okafor"
-            placeholderTextColor={colors.brandSecondaryText}
             value={nameInput}
             onChangeText={setNameInput}
-            accessibilityLabel="Contact name input"
-            accessibilityHint="Enter the person's name or nickname for voice commands"
+            placeholder="e.g. Amara or Daniel Okafor"
+            placeholderTextColor={colors.secondary}
+            accessibilityLabel="Contact name"
+            style={styles.input}
           />
-
-          <AccessibleText variant="caption" style={styles.inputLabel}>
-            Stellar Public Address (G...)
-          </AccessibleText>
+          <SText size={14} weight="600">
+            Stellar address or name*domain.com
+          </SText>
           <TextInput
-            style={[styles.input, styles.monoInput]}
-            placeholder="G..."
-            placeholderTextColor={colors.brandSecondaryText}
             value={addressInput}
             onChangeText={setAddressInput}
-            autoCapitalize="characters"
+            placeholder="G… or name*domain.com"
+            placeholderTextColor={colors.secondary}
+            autoCapitalize="none"
             autoCorrect={false}
-            accessibilityLabel="Stellar public key input"
-            accessibilityHint="Enter the 56 character Stellar G-address"
+            accessibilityLabel="Stellar address or federation address"
+            style={[styles.input, styles.mono]}
           />
-
+          <View style={styles.row8}>
+            <Button
+              label="Scan QR code"
+              icon="scan"
+              variant="secondary"
+              size="compact"
+              onPress={() => router.push({ pathname: '/send/scan', params: { purpose: 'contact' } })}
+              style={styles.flex}
+            />
+            <Button
+              label={isFindingSender ? 'Finding…' : 'Use last sender'}
+              variant="secondary"
+              size="compact"
+              disabled={isFindingSender}
+              onPress={() => void fillLastSender()}
+              style={styles.flex}
+            />
+          </View>
           {formError ? (
-            <AccessibleText variant="caption" style={styles.errorText}>
+            <Notice kind="danger" icon="alert">
               {formError}
-            </AccessibleText>
+            </Notice>
           ) : null}
-
-          <AccessibleButton
-            label={isAdding ? 'Saving Contact...' : 'Save Contact'}
-            accessibilityHint="Validates address and saves to your verified contact list"
-            variant="primary"
-            onPress={handleAddContact}
-            disabled={isAdding}
-            style={styles.saveBtn}
-          />
-        </Card>
-
-        {/* Contact List */}
-        <View style={styles.listSection}>
-          <AccessibleText variant="label" style={styles.listSectionTitle}>
-            SAVED CONTACTS ({contacts.length})
-          </AccessibleText>
-
-          {isLoading ? (
-            <ActivityIndicator size="large" color={colors.brandYellow} style={styles.loader} />
-          ) : contacts.length === 0 ? (
-            <Card style={styles.emptyCard}>
-              <AccessibleText variant="body" style={styles.emptyText}>
-                No verified contacts saved yet. Add a contact above or ask the assistant: &quot;Add contact David G...&quot;.
-              </AccessibleText>
-            </Card>
-          ) : (
-            contacts.map((contact) => (
-              <Card key={contact.id} style={styles.contactCard}>
-                <View style={styles.contactInfo}>
-                  <AccessibleText variant="subtitle" style={styles.contactName}>
-                    {contact.name}
-                  </AccessibleText>
-                  <AccessibleText variant="caption" style={styles.contactAddress}>
-                    {contact.address.slice(0, 10)}...{contact.address.slice(-10)}
-                  </AccessibleText>
-                </View>
-                <AccessibleButton
-                  label="Delete"
-                  accessibilityHint={`Deletes ${contact.name} from contacts`}
-                  variant="danger"
-                  onPress={() => handleDelete(contact)}
-                  style={styles.deleteBtn}
-                />
-              </Card>
-            ))
-          )}
+          <Button label="Save contact" loading={isSaving} onPress={() => void save()} />
         </View>
-      </ScrollView>
-    </SafeAreaView>
+      ) : null}
+
+      <View style={styles.searchCol}>
+        <SText size={14} weight="600">
+          Search contacts
+        </SText>
+        <View style={styles.search}>
+          <Icon name="search" size={20} />
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder="Name or last 4 characters"
+            placeholderTextColor={colors.secondary}
+            accessibilityLabel="Search contacts by name or last 4 characters"
+            style={styles.searchInput}
+          />
+        </View>
+      </View>
+
+      <Notice kind="warning" icon="alert">
+        A valid address doesn&apos;t prove who owns it. Check with the person before saving.
+      </Notice>
+
+      {isLoading ? <ActivityIndicator size="large" color={colors.black} /> : null}
+
+      {!isLoading && !contacts.length ? (
+        <Notice icon="info">
+          No contacts yet. Scan their QR code, use the last sender, or after someone pays you, say &quot;save sender as&quot; and their name.
+        </Notice>
+      ) : null}
+
+      <View style={styles.list}>
+        {visible.map((c) => (
+          <View key={c.id} style={styles.row}>
+            <View style={styles.avatar} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+              <SText size={16} weight="800" color={colors.yellow}>
+                {initials(c.name)}
+              </SText>
+            </View>
+            <View
+              style={styles.flex}
+              accessible={true}
+              accessibilityLabel={`${c.name}, ${c.federationAddress ? `${c.federationAddress}, ` : ''}address ending in ${c.address.slice(-4).split('').join(', ')}`}
+            >
+              <SText size={17} weight="700" numberOfLines={1}>
+                {c.name}
+              </SText>
+              <SText size={14} color={colors.secondary} numberOfLines={1}>
+                {c.federationAddress ? `${c.federationAddress} · ` : ''}ends{' '}
+                <SText size={14} weight="700" mono>
+                  {c.address.slice(-4)}
+                </SText>
+              </SText>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Pay ${c.name}`}
+              onPress={() => pay(c)}
+              style={({ pressed }) => [styles.payBtn, pressed ? styles.pressed : null]}
+            >
+              <SText size={15} weight="600">
+                Pay
+              </SText>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`More options for ${c.name}`}
+              onPress={() => more(c)}
+              style={({ pressed }) => [styles.moreBtn, pressed ? styles.pressed : null]}
+            >
+              <Icon name="more" size={22} />
+            </Pressable>
+          </View>
+        ))}
+      </View>
+    </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: colors.brandMilky,
-  },
-  container: {
-    padding: spacing.md,
-    paddingBottom: spacing.xxl,
-  },
-  header: {
-    marginBottom: spacing.md,
-  },
-  backBtn: {
-    alignSelf: 'flex-start',
-    marginBottom: spacing.sm,
-  },
-  title: {
-    fontSize: 26,
-    color: colors.brandBlack,
-    fontWeight: 'bold',
-  },
-  subtitle: {
-    color: colors.brandSecondaryText,
-    marginTop: spacing.xs,
-  },
-  card: {
-    backgroundColor: colors.brandWhite,
-    borderColor: colors.brandBorder,
-    borderWidth: 1,
-    marginBottom: spacing.lg,
-  },
-  cardTitle: {
-    color: colors.brandBlack,
-    marginBottom: spacing.sm,
-    letterSpacing: 1,
-  },
-  inputLabel: {
-    color: colors.brandSecondaryText,
-    marginTop: spacing.sm,
-    marginBottom: spacing.xs,
+  flex: { flex: 1, minWidth: 0 },
+  pressed: { opacity: 0.7 },
+  askWrap: { paddingHorizontal: 20, paddingVertical: 8 },
+  addBtn: { minHeight: 48, paddingHorizontal: 14 },
+  addCard: {
+    gap: 8,
+    padding: 16,
+    borderRadius: 20,
+    backgroundColor: colors.white,
+    borderWidth: 2,
+    borderColor: colors.black,
   },
   input: {
-    backgroundColor: colors.brandMilky,
-    borderWidth: 1,
-    borderColor: colors.brandBorder,
-    borderRadius: 8,
-    padding: spacing.md,
-    color: colors.brandBlack,
+    minHeight: 52,
+    borderRadius: 16,
+    borderWidth: 2,
+    borderColor: colors.black,
+    backgroundColor: colors.white,
+    paddingHorizontal: 14,
     fontSize: 16,
-    minHeight: 48,
+    color: colors.black,
+    fontFamily: 'Inter_400Regular',
   },
-  monoInput: {
-    fontSize: 13,
-    letterSpacing: 0.5,
-  },
-  saveBtn: {
-    marginTop: spacing.md,
-    backgroundColor: colors.brandYellow,
-  },
-  errorText: {
-    color: colors.danger,
-    marginTop: spacing.sm,
-  },
-  listSection: {
-    marginTop: spacing.xs,
-  },
-  listSectionTitle: {
-    color: colors.brandSecondaryText,
-    marginBottom: spacing.sm,
-    letterSpacing: 1,
-  },
-  loader: {
-    marginVertical: spacing.xl,
-  },
-  emptyCard: {
-    backgroundColor: colors.brandWhite,
-    borderColor: colors.brandBorder,
-    borderWidth: 1,
-  },
-  emptyText: {
-    color: colors.brandSecondaryText,
-    textAlign: 'center',
-    lineHeight: 22,
-  },
-  contactCard: {
-    backgroundColor: colors.brandWhite,
-    borderColor: colors.brandBorder,
-    borderWidth: 1,
-    marginBottom: spacing.sm,
+  mono: { fontFamily: 'monospace' },
+  row8: { flexDirection: 'row', gap: 8 },
+  searchCol: { gap: 6 },
+  search: {
+    minHeight: 52,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    gap: 10,
+    paddingHorizontal: 14,
+    borderRadius: 16,
+    borderWidth: 2,
+    borderColor: colors.black,
+    backgroundColor: colors.white,
   },
-  contactInfo: {
-    flex: 1,
-    marginRight: spacing.sm,
+  searchInput: { flex: 1, fontSize: 16, color: colors.black, fontFamily: 'Inter_400Regular', minHeight: 48 },
+  list: { gap: 10 },
+  row: {
+    minHeight: 76,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingLeft: 14,
+    paddingRight: 8,
+    borderRadius: 18,
+    backgroundColor: colors.white,
+    borderWidth: 1.5,
+    borderColor: colors.border,
   },
-  contactName: {
-    color: colors.brandBlack,
-    fontWeight: 'bold',
-    fontSize: 18,
+  avatar: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: colors.black,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  contactAddress: {
-    color: colors.brandSecondaryText,
-    marginTop: spacing.xs,
-    fontFamily: 'monospace',
+  payBtn: {
+    minHeight: 44,
+    paddingHorizontal: 14,
+    borderRadius: 12,
+    borderWidth: 2,
+    borderColor: colors.black,
+    backgroundColor: colors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  deleteBtn: {
-    minWidth: 80,
-  },
+  moreBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
 });

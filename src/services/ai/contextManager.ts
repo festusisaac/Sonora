@@ -4,6 +4,7 @@ import {
   DisambiguationCandidate,
   ConversationTurn,
 } from './aiTypes';
+import { say } from '../i18n/phrases';
 
 export class ConversationContextManager {
   private currentStep: WorkflowStep = 'idle';
@@ -76,7 +77,7 @@ export class ConversationContextManager {
   public cancelWorkflow(): string {
     const wasActive = this.currentStep !== 'idle';
     this.reset();
-    return wasActive ? 'Payment workflow cancelled.' : 'Action cancelled.';
+    return wasActive ? say('workflowCancelled') : say('actionCancelled');
   }
 
   public reset(): void {

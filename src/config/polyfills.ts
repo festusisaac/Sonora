@@ -12,6 +12,45 @@
  */
 
 import 'react-native-get-random-values';
+import 'react-native-url-polyfill/auto';
+
+// Polyfill AbortSignal.timeout and AbortSignal.any for React Native Hermes (required by @stellar/stellar-sdk's feaxios)
+if (typeof AbortSignal !== 'undefined') {
+  const signalCtor = AbortSignal as unknown as {
+    timeout?: (ms: number) => AbortSignal;
+    any?: (signals: AbortSignal[]) => AbortSignal;
+  };
+
+  if (typeof signalCtor.timeout !== 'function') {
+    signalCtor.timeout = (ms: number): AbortSignal => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => {
+        const err = new Error(`timeout of ${ms} ms exceeded`);
+        err.name = 'TimeoutError';
+        controller.abort(err);
+      }, ms);
+      if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+        (timer as unknown as { unref: () => void }).unref();
+      }
+      return controller.signal;
+    };
+  }
+
+  if (typeof signalCtor.any !== 'function') {
+    signalCtor.any = (signals: AbortSignal[]): AbortSignal => {
+      const controller = new AbortController();
+      for (const s of signals) {
+        if (!s) continue;
+        if (s.aborted) {
+          controller.abort(s.reason);
+          break;
+        }
+        s.addEventListener('abort', () => controller.abort(s.reason), { once: true });
+      }
+      return controller.signal;
+    };
+  }
+}
 
 // Polyfill btoa / atob using standard typed arrays if missing in older environments
 const globalScope = globalThis as unknown as {

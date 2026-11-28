@@ -3,6 +3,28 @@ import { WalletDerivationService } from './walletDerivationService';
 import { WalletKeyStorage } from '../security/walletKeyStorage';
 import { BackupChallenge, BackupChallengeItem } from '../../types/wallet';
 
+/**
+ * Thrown when an operation would overwrite an existing wallet's keys.
+ * Replacing a wallet must be an explicit, authenticated user decision.
+ */
+export class WalletExistsError extends Error {
+  public readonly code = 'WALLET_EXISTS';
+  constructor(
+    message = 'A wallet already exists on this device. Creating or restoring another wallet would replace it and you could lose access to your funds.'
+  ) {
+    super(message);
+    this.name = 'WalletExistsError';
+  }
+}
+
+export interface WalletCreationOptions {
+  /**
+   * Only set after the user explicitly confirmed (and authenticated) that the
+   * existing wallet should be permanently replaced.
+   */
+  replaceExisting?: boolean;
+}
+
 export interface WalletCreationResult {
   mnemonic: string;
   words: string[];
@@ -21,7 +43,14 @@ export class WalletCreationService {
    * Generates a brand new 24-word wallet, derives account 0, and stores keys in Keystore.
    * By default, the wallet is marked as NOT backed up until the user passes the challenge.
    */
-  public static async createWallet(): Promise<WalletCreationResult> {
+  public static async createWallet(
+    options: WalletCreationOptions = {}
+  ): Promise<WalletCreationResult> {
+    // 0. Never silently overwrite an existing wallet
+    if (!options.replaceExisting && (await WalletKeyStorage.hasWallet())) {
+      throw new WalletExistsError();
+    }
+
     // 1. Generate 24-word English mnemonic with 256-bit entropy
     const mnemonic = MnemonicService.generate24WordMnemonic();
     const words = MnemonicService.splitMnemonic(mnemonic);

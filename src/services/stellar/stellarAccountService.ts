@@ -50,6 +50,42 @@ export class StellarAccountService {
       ) {
         return null;
       }
+
+      // Direct fetch fallback if Horizon SDK client hits a React Native transport quirk
+      try {
+        const res = await fetch(
+          `${StellarNetworkConfig.HORIZON_URL}/accounts/${encodeURIComponent(publicKey)}`
+        );
+        if (res.status === 404) {
+          return null;
+        }
+        if (res.ok) {
+          const response = (await res.json()) as any;
+          return {
+            accountId: response.id,
+            sequence: response.sequence,
+            subentryCount: response.subentry_count,
+            balances: (response.balances || []).map((b: any) => ({
+              asset_type: b.asset_type,
+              asset_code: b.asset_code,
+              asset_issuer: b.asset_issuer,
+              balance: b.balance,
+              buying_liabilities: b.buying_liabilities,
+              selling_liabilities: b.selling_liabilities,
+              is_authorized: b.is_authorized,
+            })),
+            flags: {
+              auth_required: response.flags?.auth_required,
+              auth_revocable: response.flags?.auth_revocable,
+              auth_immutable: response.flags?.auth_immutable,
+              auth_clawback_enabled: response.flags?.auth_clawback_enabled,
+            },
+          };
+        }
+      } catch {
+        // Ignore fallback error and propagate original SDK error
+      }
+
       const message = err instanceof Error ? err.message : 'Failed to query Stellar account';
       throw new Error(message);
     }

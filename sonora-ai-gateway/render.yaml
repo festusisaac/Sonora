@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: sonora-ai-gateway
+    runtime: node
+    plan: free
+    rootDir: sonora-ai-gateway
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /v1/health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: GEMINI_MODEL
+        value: gemini-flash-lite-latest
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: ELEVENLABS_VOICE_ID
+        value: EXAVITQu4vr4xnSDxMaL
+      - key: NODE_ENV
+        value: production
+      # Must be set manually in the Render dashboard to the SAME secret used as
+      # EXPO_PUBLIC_AI_GATEWAY_TOKEN in the app build (EAS environment variable).
+      # A randomly generated value would not match the app and every request would fail.
+      - key: GATEWAY_AUTH_TOKEN
+        sync: false
