@@ -2,6 +2,40 @@ import { StellarBalanceService } from '../../src/services/stellar/stellarBalance
 import { StellarAccountInfo } from '../../src/types/stellar';
 
 describe('StellarBalanceService', () => {
+  // Regression: Horizon reports "0.0000000" liabilities on every funded account, and an
+  // empty USDC trustline has a zero balance. These must not be treated as invalid amounts.
+  it('handles the zero liabilities and zero trustline balances Horizon really returns', () => {
+    const issuer = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+    const funded: StellarAccountInfo = {
+      accountId: issuer,
+      sequence: '100',
+      subentryCount: 1,
+      balances: [
+        {
+          asset_type: 'credit_alphanum4',
+          asset_code: 'USDC',
+          asset_issuer: issuer,
+          balance: '0.0000000',
+          buying_liabilities: '0.0000000',
+          selling_liabilities: '0.0000000',
+        },
+        {
+          asset_type: 'native',
+          balance: '10000.0000000',
+          buying_liabilities: '0.0000000',
+          selling_liabilities: '0.0000000',
+        },
+      ],
+    };
+
+    const res = StellarBalanceService.calculateAccountReserves(funded);
+    expect(res.totalXlm).toBe('10000');
+    expect(res.availableXlm).toBe('9998.5');
+
+    const usdc = StellarBalanceService.calculateIssuedAssetAvailable(funded, 'USDC', issuer);
+    expect(usdc.availableStroops).toBe(0n);
+  });
+
   it('correctly calculates minimum account reserve based on subentry count: (2 + subentries) * 0.5 XLM', () => {
     // 0 subentries -> (2 + 0) * 0.5 = 1.0 XLM reserve
     const account0Subentries: StellarAccountInfo = {

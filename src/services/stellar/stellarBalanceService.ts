@@ -1,7 +1,7 @@
 import { StellarNetworkConfig } from './stellarNetworkConfig';
 import { StellarAccountInfo, AccountReserveDetails } from '../../types/stellar';
 import {
-  decimalToStroops,
+  balanceToStroops,
   stroopsToDecimal,
 } from '../../utils/stroop';
 
@@ -24,11 +24,11 @@ export class StellarBalanceService {
   ): AccountReserveDetails {
     // 1. Locate Native XLM balance line
     const nativeLine = accountInfo.balances.find((b) => b.asset_type === 'native');
-    const totalXlmStroops = nativeLine ? decimalToStroops(nativeLine.balance) : 0n;
+    const totalXlmStroops = nativeLine ? balanceToStroops(nativeLine.balance) : 0n;
 
     // 2. Selling liabilities on native XLM
     const sellingLiabilitiesStroops = nativeLine?.selling_liabilities
-      ? decimalToStroops(nativeLine.selling_liabilities)
+      ? balanceToStroops(nativeLine.selling_liabilities)
       : 0n;
 
     // 3. Minimum Reserve = (2 + subentries) * 0.5 XLM
@@ -79,9 +79,9 @@ export class StellarBalanceService {
       return { available: '0', availableStroops: 0n };
     }
 
-    const totalStroops = decimalToStroops(line.balance);
+    const totalStroops = balanceToStroops(line.balance);
     const sellingLiabilitiesStroops = line.selling_liabilities
-      ? decimalToStroops(line.selling_liabilities)
+      ? balanceToStroops(line.selling_liabilities)
       : 0n;
 
     const availableStroops =

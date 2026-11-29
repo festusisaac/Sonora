@@ -26,6 +26,23 @@ export function uint8ArrayToHex(bytes: Uint8Array): string {
  * Example: "0.0000001" -> 1n
  */
 export function decimalToStroops(amount: string): bigint {
+  const stroops = parseStroops(amount);
+  if (stroops <= 0n) {
+    throw new Error('Amount must be greater than zero.');
+  }
+  return stroops;
+}
+
+/**
+ * Converts a balance or liability reported by Horizon (e.g. "0.0000000") to stroops.
+ * Unlike decimalToStroops, zero is valid here: most accounts have zero liabilities,
+ * and an empty trustline has a zero balance.
+ */
+export function balanceToStroops(amount: string): bigint {
+  return parseStroops(amount);
+}
+
+function parseStroops(amount: string): bigint {
   const trimmed = amount.trim();
 
   if (!trimmed) {
@@ -51,12 +68,7 @@ export function decimalToStroops(amount: string): bigint {
   const paddedFraction = fractionalPart.padEnd(MAX_STELLAR_DECIMALS, '0');
   const combined = `${wholePart}${paddedFraction}`;
 
-  const stroops = BigInt(combined);
-  if (stroops <= 0n) {
-    throw new Error('Amount must be greater than zero.');
-  }
-
-  return stroops;
+  return BigInt(combined);
 }
 
 /**
