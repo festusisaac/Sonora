@@ -150,6 +150,15 @@ function proofError(status: number, data: any): PinBackupError {
 }
 
 export class PinBackupService {
+  /**
+   * Wakes the backup database while the user is still typing their phone number and PIN.
+   * The free database sleeps when idle and takes a few seconds to wake; doing it early means
+   * the real save or restore answers quickly. Sends no personal data: a fixed, meaningless lookup.
+   */
+  public static warmUp(): void {
+    void call('/v1/backup/salt', { lookup: lookupFor('sonora-warmup') }).catch(() => {});
+  }
+
   public static async isEnabled(): Promise<boolean> {
     return (await SecureStorageService.getItem(LOCAL_FLAG)) === 'true';
   }

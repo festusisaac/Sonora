@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { StyleSheet, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
@@ -20,6 +20,10 @@ import { Button } from '../../src/components/sonora/Button';
 import { SonoraAlert } from '../../src/components/sonora/Dialog';
 
 export default function RestoreWalletScreen() {
+  // Wake the backup database early, so a PIN restore answers quickly
+  useEffect(() => {
+    PinBackupService.warmUp();
+  }, []);
   const { restoreWallet, isLoading } = useWallet();
   const [phraseInput, setPhraseInput] = useState<string>('');
   const [announcement, setAnnouncement] = useState<string>('');

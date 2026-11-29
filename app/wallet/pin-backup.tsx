@@ -32,6 +32,7 @@ export default function PinBackupScreen() {
 
   useEffect(() => {
     PinBackupService.isEnabled().then(setHasBackup).catch(() => {});
+    PinBackupService.warmUp();
     void TTSService.speak(INTRO).catch(() => {});
   }, []);
 
