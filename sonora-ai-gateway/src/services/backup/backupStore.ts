@@ -32,7 +32,7 @@ export interface BackupStore {
 
 export class PostgresBackupStore implements BackupStore {
   private pool: Pool;
-  private ready: Promise<void>;
+  private ready: Promise<void> | null = null;
 
   constructor(connectionString: string) {
     this.pool = new Pool({
@@ -43,12 +43,30 @@ export class PostgresBackupStore implements BackupStore {
       // connection and use the provider's pooled connection string (e.g. Neon "-pooler").
       max: process.env.VERCEL ? 1 : 5,
       idleTimeoutMillis: process.env.VERCEL ? 5_000 : 30_000,
+      // Free Neon databases sleep when idle and take a few seconds to wake up
+      connectionTimeoutMillis: 15_000,
     });
-    this.ready = this.migrate();
+  }
+
+  /** Create the table once per instance; a failed attempt (e.g. database still waking) is retried next time. */
+  private ensureReady(): Promise<void> {
+    if (!this.ready) {
+      this.ready = this.migrate().catch((err) => {
+        this.ready = null;
+        throw err;
+      });
+    }
+    return this.ready;
+  }
+
+  /** Run a query, retrying once if the connection failed (sleeping database waking up). */
+  private async query(text: string, values?: unknown[]) {
+    await this.ensureReady();
+    return this.withRetry(() => this.pool.query(text, values));
   }
 
   private async migrate(): Promise<void> {
-    await this.pool.query(`
+    await this.withRetry(() => this.pool.query(`
       CREATE TABLE IF NOT EXISTS pin_backups (
         id TEXT PRIMARY KEY,
         salt TEXT NOT NULL,
@@ -62,12 +80,20 @@ export class PostgresBackupStore implements BackupStore {
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
       )
-    `);
+    `));
+  }
+
+  private async withRetry<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isConnectionError(err)) throw err;
+      return fn();
+    }
   }
 
   async get(id: string): Promise<BackupRecord | null> {
-    await this.ready;
-    const { rows } = await this.pool.query('SELECT * FROM pin_backups WHERE id = $1', [id]);
+    const { rows } = await this.query('SELECT * FROM pin_backups WHERE id = $1', [id]);
     const r = rows[0];
     if (!r) return null;
     return {
@@ -84,8 +110,7 @@ export class PostgresBackupStore implements BackupStore {
   }
 
   async upsert(rec: Omit<BackupRecord, 'failedAttempts' | 'lockedUntil'>): Promise<void> {
-    await this.ready;
-    await this.pool.query(
+    await this.query(
       `INSERT INTO pin_backups (id, salt, auth_verifier, server_share_sealed, ciphertext, nonce, version)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (id) DO UPDATE SET
@@ -103,25 +128,31 @@ export class PostgresBackupStore implements BackupStore {
   }
 
   async recordFailure(id: string, failedAttempts: number, lockedUntil: Date | null): Promise<void> {
-    await this.ready;
-    await this.pool.query(
+    await this.query(
       'UPDATE pin_backups SET failed_attempts = $2, locked_until = $3, updated_at = now() WHERE id = $1',
       [id, failedAttempts, lockedUntil]
     );
   }
 
   async resetFailures(id: string): Promise<void> {
-    await this.ready;
-    await this.pool.query(
+    await this.query(
       'UPDATE pin_backups SET failed_attempts = 0, locked_until = NULL, updated_at = now() WHERE id = $1',
       [id]
     );
   }
 
   async delete(id: string): Promise<void> {
-    await this.ready;
-    await this.pool.query('DELETE FROM pin_backups WHERE id = $1', [id]);
+    await this.query('DELETE FROM pin_backups WHERE id = $1', [id]);
   }
+}
+
+function isConnectionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = (err as { code?: string })?.code ?? '';
+  return (
+    /timed out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket disconnected|Connection terminated/i.test(msg) ||
+    ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', '57P01', '08006', '08001'].includes(code)
+  );
 }
 
 /** In-memory store — used by the test suite only. */
