@@ -43,6 +43,9 @@ export interface WalletMetadata {
   network: NetworkType;
 }
 
+/** How the user gets their wallet back on a new phone. */
+export type RecoveryMethod = 'passkey' | 'phrase';
+
 export interface BackupChallengeItem {
   index: number; // 1-based index (e.g. 4 for 4th word)
   word: string;  // Correct word

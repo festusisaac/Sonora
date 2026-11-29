@@ -16,6 +16,8 @@ import { fetchStellarAccount } from '../../src/services/stellar/account';
 import { LanguageService, AppLanguage } from '../../src/services/i18n/language';
 import { VoicePrefs, VoicePreferences, SpeakMoneyMode } from '../../src/services/preferences/voicePreferences';
 import { say } from '../../src/services/i18n/phrases';
+import { WalletKeyStorage } from '../../src/services/security/walletKeyStorage';
+import { PinBackupService } from '../../src/services/backup/pinBackupService';
 import { colors } from '../../src/theme/colors';
 import { SonoraAlert } from '../../src/components/sonora/Dialog';
 
@@ -156,6 +158,14 @@ export default function SettingsScreen() {
 
   useEffect(() => LanguageService.subscribe(setLanguage), []);
   useEffect(() => VoicePrefs.subscribe(setPrefs), []);
+
+  const [recovery, setRecovery] = useState<'passkey' | 'phrase'>('phrase');
+  const [pinOn, setPinOn] = useState(false);
+  useEffect(() => {
+    if (!publicKey) return;
+    WalletKeyStorage.getRecoveryMethod().then(setRecovery).catch(() => {});
+    PinBackupService.isEnabled().then(setPinOn).catch(() => {});
+  }, [publicKey]);
 
   const confirm = async (text: string) => {
     setAnnouncement(text);
@@ -340,12 +350,44 @@ export default function SettingsScreen() {
 
       <Section title="WALLET & PRIVACY">
         <Row title="Network" value={<SText size={15} weight="700">Stellar Testnet</SText>} />
+        {recovery === 'passkey' ? (
+          <Row
+            title="Wallet backup"
+            detail="Restore on a new phone with your Google account and fingerprint"
+            value={
+              <View style={styles.status}>
+                <Icon name="fingerprint" size={16} color={colors.successText} strokeWidth={2.2} />
+                <SText size={14} weight="700" color={colors.successText}>
+                  Passkey
+                </SText>
+              </View>
+            }
+          />
+        ) : null}
         <Row
-          title="Recovery phrase"
-          hint={isBackedUp ? 'Opens your recovery phrase after fingerprint or PIN' : 'Starts the backup check'}
-          onPress={() => router.push(isBackedUp ? '/wallet/create' : '/wallet/backup-verify')}
+          title="Recovery PIN"
+          detail={pinOn ? 'Restore with your phone number and PIN' : 'Add a PIN backup — no words to remember'}
+          onPress={() => router.push('/wallet/pin-backup' as never)}
           value={
-            isBackedUp ? (
+            <SText size={14} weight="700" color={pinOn ? colors.successText : colors.warningText}>
+              {pinOn ? 'On' : 'Not set'}
+            </SText>
+          }
+        />
+        <Row
+          title={recovery === 'passkey' ? '24 words (optional)' : 'Recovery phrase'}
+          hint={
+            recovery === 'passkey'
+              ? 'Optional extra backup for people who can braille or have help'
+              : isBackedUp
+                ? 'Opens your recovery phrase after fingerprint or PIN'
+                : 'Opens your recovery phrase'
+          }
+          onPress={() => router.push('/wallet/create')}
+          value={
+            recovery === 'passkey' ? (
+              <Icon name="chevronRight" size={20} />
+            ) : isBackedUp ? (
               <View style={styles.status}>
                 <Icon name="check" size={16} color={colors.successText} strokeWidth={3} />
                 <SText size={14} weight="700" color={colors.successText}>

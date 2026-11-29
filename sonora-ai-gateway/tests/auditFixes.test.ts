@@ -70,3 +70,27 @@ describe('Gateway audit fixes', () => {
     expect(contents[1].role).toBe('model');
   });
 });
+
+describe('Passkey domain verification', () => {
+  let app: any;
+  beforeAll(async () => {
+    app = buildServer();
+    await app.ready();
+  });
+  afterAll(async () => {
+    await app.close();
+  });
+
+  test('serves assetlinks.json publicly with the credential-manager relation', async () => {
+    const res = await supertest(app.server).get('/.well-known/assetlinks.json');
+    expect(res.status).toBe(200);
+    expect(res.body[0].relation).toContain('delegate_permission/common.get_login_creds');
+    expect(res.body[0].target.package_name).toBe('com.sonora.wallet');
+  });
+
+  test('serves apple-app-site-association publicly', async () => {
+    const res = await supertest(app.server).get('/.well-known/apple-app-site-association');
+    expect(res.status).toBe(200);
+    expect(res.body.webcredentials).toBeDefined();
+  });
+});

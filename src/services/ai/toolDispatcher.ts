@@ -14,12 +14,9 @@ import { getHorizonServer } from '../stellar/client';
 import { AssetIdentifier, MemoDetails } from '../../types/transaction.types';
 import { stroopsToDecimal } from '../../utils/stroop';
 import { useTransactionStore } from '../../store/transactionStore';
-import { useWalletStore } from '../../store/walletStore';
-import { WalletCreationService } from '../wallet/walletCreationService';
-import { StellarTestnetFundingService } from '../stellar/stellarTestnetFundingService';
 import { StellarFederationService } from '../stellar/stellarFederationService';
 import { WalletKeyStorage } from '../security/walletKeyStorage';
-import { MnemonicHandoff } from '../security/mnemonicHandoff';
+import { PasskeyWalletService } from '../wallet/passkeyWalletService';
 import { TTSService } from '../speech/tts';
 import { ENV } from '../../config/env';
 import { ReceiptService } from '../receipts/receiptService';
@@ -111,31 +108,11 @@ export class ToolDispatcher {
             'WALLET_EXISTS: A wallet already exists on this device. Creating a new one would replace it, so SONORA refused.'
           );
         }
-        const creation = await WalletCreationService.createWallet();
-        // Hand the phrase to the recovery screen in memory only (never via route params or tool results)
-        MnemonicHandoff.set(creation.mnemonic);
-        let funded = false;
-        try {
-          const fundRes = await StellarTestnetFundingService.fundAccount(creation.publicKey);
-          funded = Boolean(fundRes.success);
-        } catch {
-          // Funding can be retried if Friendbot is congested
-        }
-        const wStore = useWalletStore.getState();
-        wStore.setPublicKey(creation.publicKey);
-        wStore.setBackedUp(false);
-        if (funded) {
-          wStore.setBalances([
-            {
-              code: 'XLM',
-              balance: '10000.0000000',
-            },
-          ]);
-        }
+        // The wallet is created on the setup screen: a passkey (one fingerprint) or, on
+        // phones without passkeys, a recovery PIN. Nobody has to memorize 24 words.
         return {
           success: true,
-          publicKey: creation.publicKey,
-          funded,
+          action: PasskeyWalletService.isSupported() ? 'OPEN_PASSKEY_SETUP' : 'OPEN_PIN_SETUP',
         };
       }
       case 'getAccountDetails': {

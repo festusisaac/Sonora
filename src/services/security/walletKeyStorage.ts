@@ -1,5 +1,5 @@
 import { SecureStorageService, SecureStorageOptions } from '../storage/secureStore';
-import { WalletMetadata } from '../../types/wallet';
+import { WalletMetadata, RecoveryMethod } from '../../types/wallet';
 
 /**
  * WalletKeyStorage
@@ -20,6 +20,7 @@ export class WalletKeyStorage {
   private static readonly KEY_PUBLIC_KEY = 'wallet_public_key';
   private static readonly KEY_BACKUP_STATUS = 'wallet_backup_verified';
   private static readonly KEY_METADATA = 'wallet_metadata';
+  private static readonly KEY_RECOVERY_METHOD = 'wallet_recovery_method';
 
   /**
    * Securely saves new wallet keys and metadata.
@@ -144,6 +145,16 @@ export class WalletKeyStorage {
     }
   }
 
+  /** Records how this wallet can be recovered on a new phone. */
+  public static async setRecoveryMethod(method: RecoveryMethod): Promise<void> {
+    await SecureStorageService.setItem(this.KEY_RECOVERY_METHOD, method);
+  }
+
+  public static async getRecoveryMethod(): Promise<RecoveryMethod> {
+    const v = await SecureStorageService.getItem(this.KEY_RECOVERY_METHOD);
+    return v === 'passkey' ? 'passkey' : 'phrase';
+  }
+
   /**
    * Completely purges all wallet secrets and data from Keystore.
    */
@@ -153,5 +164,7 @@ export class WalletKeyStorage {
     await SecureStorageService.deleteItem(this.KEY_PUBLIC_KEY);
     await SecureStorageService.deleteItem(this.KEY_BACKUP_STATUS);
     await SecureStorageService.deleteItem(this.KEY_METADATA);
+    await SecureStorageService.deleteItem(this.KEY_RECOVERY_METHOD);
+    await SecureStorageService.deleteItem('pin_backup_enabled');
   }
 }

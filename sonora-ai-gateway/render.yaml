@@ -20,8 +20,27 @@ services:
         value: EXAVITQu4vr4xnSDxMaL
       - key: NODE_ENV
         value: production
+      # Passkeys: SHA-256 of the app signing certificate(s), from `eas credentials`
+      # (comma-separated, e.g. the EAS build key and your debug key)
+      - key: ANDROID_CERT_SHA256
+        sync: false
+      - key: ANDROID_PACKAGE_NAME
+        value: com.sonora.wallet
+      # PIN backup: server-only secret. Generated once by Render — never change it,
+      # or every existing PIN backup becomes unusable.
+      - key: BACKUP_PEPPER
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: sonora-db
+          property: connectionString
       # Must be set manually in the Render dashboard to the SAME secret used as
       # EXPO_PUBLIC_AI_GATEWAY_TOKEN in the app build (EAS environment variable).
       # A randomly generated value would not match the app and every request would fail.
       - key: GATEWAY_AUTH_TOKEN
         sync: false
+
+databases:
+  - name: sonora-db
+    plan: free
+    databaseName: sonora

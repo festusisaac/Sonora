@@ -16,6 +16,16 @@ const envSchema = z.object({
   ELEVENLABS_API_KEY: z.string().default(''),
   ELEVENLABS_VOICE_ID: z.string().default('EXAVITQu4vr4xnSDxMaL'), // Default to 'Sarah' (premade, works on free tier)
   RATE_LIMIT_MAX: z.coerce.number().default(60),
+  // Passkeys: the app must prove it owns this domain
+  ANDROID_PACKAGE_NAME: z.string().default('com.sonora.wallet'),
+  /** Comma-separated SHA-256 signing-certificate fingerprints (AA:BB:...) from `eas credentials`. */
+  ANDROID_CERT_SHA256: z.string().default(''),
+  /** "<TEAM_ID>.com.sonora.wallet" for iOS passkeys. */
+  APPLE_APP_ID: z.string().default(''),
+  // PIN backup (encrypted wallet backups unlocked with a user PIN)
+  DATABASE_URL: z.string().default(''),
+  /** Server-only secret (32+ chars). Never stored in the database. Never change it once set. */
+  BACKUP_PEPPER: z.string().default(''),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(60000),
 });
 

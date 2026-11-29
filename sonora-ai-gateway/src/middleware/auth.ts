@@ -3,7 +3,14 @@ import { timingSafeEqual } from 'crypto';
 import { config } from '../config/env';
 
 /** Endpoints that intentionally expose no data and need no token. */
-const PUBLIC_PATHS = new Set(['/v1/health', '/v1/ai/status', '/v1/tts/status']);
+const PUBLIC_PATHS = new Set([
+  '/v1/health',
+  '/v1/ai/status',
+  '/v1/tts/status',
+  // Passkey domain verification files must be public
+  '/.well-known/assetlinks.json',
+  '/.well-known/apple-app-site-association',
+]);
 
 function tokensMatch(provided: string, expected: string): boolean {
   const a = Buffer.from(provided);

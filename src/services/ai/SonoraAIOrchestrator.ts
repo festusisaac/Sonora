@@ -17,11 +17,8 @@ import { TTSService } from '../speech/tts';
 import { useAIStore } from '../../store/aiStore';
 import { useWalletStore } from '../../store/walletStore';
 import { useTransactionStore } from '../../store/transactionStore';
-import { WalletCreationService, WalletExistsError } from '../wallet/walletCreationService';
 import { VoiceBackupService } from '../wallet/voiceBackupService';
-import { StellarTestnetFundingService } from '../stellar/stellarTestnetFundingService';
 import { WalletKeyStorage } from '../security/walletKeyStorage';
-import { MnemonicHandoff } from '../security/mnemonicHandoff';
 import { LocalPreferencesService, PREFERENCE_KEYS } from '../storage/localStorage';
 import { ReceiptService, ReceiptData } from '../receipts/receiptService';
 import { LanguageService } from '../i18n/language';
@@ -701,47 +698,14 @@ export class SonoraAIOrchestrator {
       );
     }
 
-    try {
-      const creation = await WalletCreationService.createWallet();
-      MnemonicHandoff.set(creation.mnemonic);
-
-      let fundingSuccess = false;
-      try {
-        const fundRes = await StellarTestnetFundingService.fundAccount(creation.publicKey);
-        fundingSuccess = Boolean(fundRes.success);
-      } catch {
-        // Funding can be retried from Settings if Friendbot is congested
-      }
-
-      const wStore = useWalletStore.getState();
-      wStore.setPublicKey(creation.publicKey);
-      wStore.setBackedUp(false);
-      if (fundingSuccess) {
-        wStore.setBalances([{ code: 'XLM', balance: '10000.0000000' }]);
-      }
-
-      this.onNavigate?.('/wallet/create');
-      return await this.speakAndReturn(
-        fundingSuccess
-          ? 'Congratulations! Your new Stellar wallet has been created and funded with 10,000 test XLM. I am opening your 24-word recovery phrase screen now so you can save and verify your backup.'
-          : 'Your new Stellar wallet has been created, but test funding did not go through yet. You can retry funding from Settings. I am opening your 24-word recovery phrase screen now so you can save your backup.',
-        'create_wallet',
-        ['Read My Phrase', 'Verify Backup']
-      );
-    } catch (err: unknown) {
-      if (err instanceof WalletExistsError) {
-        this.onNavigate?.('/wallet');
-        return await this.speakAndReturn(
-          'You already have a wallet on this device, so I did not create a new one. Opening your wallet now.',
-          'create_wallet'
-        );
-      }
-      return await this.speakAndReturn(
-        `Sorry, I could not create your wallet: ${err instanceof Error ? err.message : 'Unknown error'}. Please try again.`,
-        'create_wallet',
-        ['Try Again', 'Help']
-      );
-    }
+    // Created on the setup screen: a passkey, or a recovery PIN on phones without
+    // passkeys. Nobody has to memorize or write down 24 words.
+    this.onNavigate?.({ pathname: '/onboarding/setup', params: { auto: 'create' } });
+    return await this.speakAndReturn(
+      'Opening wallet setup. There are no words to remember.',
+      'create_wallet',
+      ['Check Balance', 'Help']
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -768,10 +732,10 @@ export class SonoraAIOrchestrator {
 
   private getScreenGuidance(effectivePublicKey: string | null | undefined): string {
     if (this.currentScreen.includes('/wallet/create')) {
-      return 'You are on your 24-word recovery phrase screen. Say read my phrase to hear the words privately, four at a time, with headphones. When you have written them down, say verify backup.';
+      return 'This is the optional 24-word backup. If your wallet uses a passkey, it is already backed up and you do not need these words. If you want them anyway, say read my phrase to hear them privately, four at a time, with headphones. Say done when you are finished.';
     }
     if (this.currentScreen.includes('/wallet/backup-verify')) {
-      return 'You are on backup verification. For each of the 3 questions, say option 1, 2, 3, or 4, or say the word itself. Say repeat to hear the options again.';
+      return 'This is the optional word check. For each of the 3 questions, say option 1, 2, 3, or 4, or say the word itself. You can leave at any time; it is not required.';
     }
     if (this.currentScreen.includes('/send/scan')) {
       return 'You are on the QR code scanner. Hold your phone about 20 centimeters from the code and move it slowly. I will vibrate and speak when I find it.';
@@ -869,7 +833,11 @@ export class SonoraAIOrchestrator {
           }
           return { text: `Sorry, I could not create your wallet: ${err}. Please try again.` };
         }
-        const res = toolResult.result as { funded?: boolean };
+        const res = toolResult.result as { funded?: boolean; action?: string };
+        if (res.action === 'OPEN_PASSKEY_SETUP' || res.action === 'OPEN_PIN_SETUP') {
+          this.onNavigate?.({ pathname: '/onboarding/setup', params: { auto: 'create' } });
+          return { text: 'Opening wallet setup.' };
+        }
         this.onNavigate?.('/wallet/create');
         return {
           text: res.funded

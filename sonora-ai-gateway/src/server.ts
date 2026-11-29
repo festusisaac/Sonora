@@ -6,6 +6,8 @@ import { config, getSafeConfig, DEFAULT_DEV_TOKEN } from './config/env';
 import { authenticateRequest } from './middleware/auth';
 import { GeminiGatewayClient } from './services/gemini/geminiClient';
 import { ElevenLabsClient } from './services/tts/elevenLabsClient';
+import { PinBackupService } from './services/backup/pinBackupService';
+import { BackupStore, MemoryBackupStore, PostgresBackupStore } from './services/backup/backupStore';
 import {
   GatewayChatRequest,
   GatewayHealthResponse,
@@ -29,6 +31,33 @@ const ttsRequestSchema = z.object({
   text: z.string().min(1, 'Text is required').max(2000, 'Text exceeds 2000 characters limit'),
   voiceId: z.string().optional(),
 });
+
+const b64 = (max: number) => z.string().min(1).max(max).regex(/^[A-Za-z0-9+/=_-]+$/);
+const lookupSchema = z.string().regex(/^[a-f0-9]{64}$/);
+
+const backupSaltSchema = z.object({ lookup: lookupSchema });
+const backupSaveSchema = z.object({
+  lookup: lookupSchema,
+  salt: b64(64),
+  authKey: b64(128),
+  serverShare: b64(128),
+  ciphertext: b64(4096),
+  nonce: b64(64),
+  version: z.number().int().min(1).max(10),
+  currentAuthKey: b64(128).optional(),
+});
+const backupProofSchema = z.object({ lookup: lookupSchema, authKey: b64(128) });
+
+/** PIN backup needs Postgres + a server-only pepper; tests use an in-memory store. */
+function createBackupService(): PinBackupService | null {
+  const isTest = process.env.NODE_ENV === 'test';
+  let store: BackupStore | null = null;
+  if (config.DATABASE_URL) store = new PostgresBackupStore(config.DATABASE_URL);
+  else if (isTest) store = new MemoryBackupStore();
+  const pepper = config.BACKUP_PEPPER || (isTest ? 'test-only-pepper-0123456789abcdefghijklmnop' : '');
+  if (!store || !pepper) return null;
+  return new PinBackupService(store, pepper);
+}
 
 export function buildServer(): FastifyInstance {
   const app = fastify({
@@ -67,6 +96,81 @@ export function buildServer(): FastifyInstance {
       timestamp: Date.now(),
       uptime: process.uptime(),
     };
+  });
+
+  // ---------------------------------------------------------------- PIN backup
+  const backups = createBackupService();
+  const backupUnavailable = (reply: any) =>
+    reply.status(503).send({
+      statusCode: 503,
+      error: 'BACKUP_UNAVAILABLE',
+      message: 'PIN backup is not configured on this gateway.',
+    });
+  // Strict per-IP limits on top of the per-backup lockout
+  const strict = { config: { rateLimit: { max: 10, timeWindow: 60_000 } } };
+
+  app.post('/v1/backup/salt', strict, async (request, reply) => {
+    if (!backups) return backupUnavailable(reply);
+    const parsed = backupSaltSchema.safeParse(request.body);
+    if (!parsed.success) return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid request' });
+    return reply.send({ salt: await backups.getSalt(parsed.data.lookup) });
+  });
+
+  app.post('/v1/backup', strict, async (request, reply) => {
+    if (!backups) return backupUnavailable(reply);
+    const parsed = backupSaveSchema.safeParse(request.body);
+    if (!parsed.success) return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid request' });
+    const res = await backups.save(parsed.data);
+    if (res.ok) return reply.send({ ok: true });
+    if (res.reason === 'EXISTS') return reply.status(409).send({ error: 'BACKUP_EXISTS' });
+    if (res.reason === 'LOCKED') return reply.status(423).send({ error: 'LOCKED', retryAfterSeconds: res.retryAfterSeconds });
+    return reply.status(401).send({ error: 'WRONG_PIN' });
+  });
+
+  app.post('/v1/backup/recover', strict, async (request, reply) => {
+    if (!backups) return backupUnavailable(reply);
+    const parsed = backupProofSchema.safeParse(request.body);
+    if (!parsed.success) return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid request' });
+    const res = await backups.recover(parsed.data.lookup, parsed.data.authKey);
+    if (res.ok) return reply.send(res);
+    if (res.reason === 'LOCKED') return reply.status(423).send({ error: 'LOCKED', retryAfterSeconds: res.retryAfterSeconds });
+    return reply.status(401).send({ error: 'WRONG_PIN', attemptsBeforeLock: res.attemptsBeforeLock });
+  });
+
+  app.post('/v1/backup/delete', strict, async (request, reply) => {
+    if (!backups) return backupUnavailable(reply);
+    const parsed = backupProofSchema.safeParse(request.body);
+    if (!parsed.success) return reply.status(400).send({ statusCode: 400, error: 'Bad Request', message: 'Invalid request' });
+    const res = await backups.remove(parsed.data.lookup, parsed.data.authKey);
+    if (res.ok) return reply.send({ ok: true });
+    if (res.reason === 'LOCKED') return reply.status(423).send({ error: 'LOCKED', retryAfterSeconds: res.retryAfterSeconds });
+    return reply.status(401).send({ error: 'WRONG_PIN' });
+  });
+
+  // Passkeys: Android Digital Asset Links — lets SONORA use passkeys for this domain
+  app.get('/.well-known/assetlinks.json', async (_request, reply) => {
+    const fingerprints = config.ANDROID_CERT_SHA256.split(',')
+      .map((f) => f.trim())
+      .filter(Boolean);
+    return reply.header('Content-Type', 'application/json').send([
+      {
+        relation: [
+          'delegate_permission/common.handle_all_urls',
+          'delegate_permission/common.get_login_creds',
+        ],
+        target: {
+          namespace: 'android_app',
+          package_name: config.ANDROID_PACKAGE_NAME,
+          sha256_cert_fingerprints: fingerprints,
+        },
+      },
+    ]);
+  });
+
+  // Passkeys: Apple associated domains (iOS)
+  app.get('/.well-known/apple-app-site-association', async (_request, reply) => {
+    const apps = config.APPLE_APP_ID ? [config.APPLE_APP_ID] : [];
+    return reply.header('Content-Type', 'application/json').send({ webcredentials: { apps } });
   });
 
   // Provider status endpoint (safe: zero secrets exposed)

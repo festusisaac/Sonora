@@ -83,6 +83,13 @@ jest.mock('expo-sqlite/kv-store', () => {
   return { __esModule: true, default: api, Storage: api };
 });
 
+// Mock react-native-passkeys (unsupported by default; tests opt in)
+jest.mock('react-native-passkeys', () => ({
+  isSupported: jest.fn().mockReturnValue(false),
+  create: jest.fn(),
+  get: jest.fn(),
+}));
+
 // Mock expo-network
 jest.mock('expo-network', () => ({
   getNetworkStateAsync: jest.fn().mockResolvedValue({ isConnected: true, isInternetReachable: true }),

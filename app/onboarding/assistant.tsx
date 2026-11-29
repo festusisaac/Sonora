@@ -26,7 +26,7 @@ export default function MeetAssistantScreen() {
         </View>
       }
     >
-      <StepHeader step={1} total={4} />
+      <StepHeader step={1} total={3} />
 
       <View style={styles.titleRow}>
         <View style={styles.avatar} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">

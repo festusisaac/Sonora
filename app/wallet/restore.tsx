@@ -6,6 +6,9 @@ import { ScreenReaderAnnouncement } from '../../src/components/accessibility/Scr
 import { useWallet } from '../../src/hooks/useWallet';
 import { MnemonicService } from '../../src/services/wallet/mnemonicService';
 import { WalletExistsError } from '../../src/services/wallet/walletCreationService';
+import { PasskeyWalletService } from '../../src/services/wallet/passkeyWalletService';
+import { PinBackupService } from '../../src/services/backup/pinBackupService';
+import { useWalletStore } from '../../src/store/walletStore';
 import { DeviceAuthenticationService } from '../../src/services/security/deviceAuthenticationService';
 import { ClipboardService } from '../../src/services/device/clipboard';
 import { HapticsService } from '../../src/services/device/haptics';
@@ -104,6 +107,98 @@ export default function RestoreWalletScreen() {
     }
   };
 
+  const passkeys = PasskeyWalletService.isSupported();
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+
+  /** Restore with the passkey synced through the user's Google account — no words needed. */
+  const restoreWithPasskey = async (replaceExisting = false) => {
+    setPasskeyBusy(true);
+    setErrorStatus(null);
+    try {
+      const { publicKey } = await PasskeyWalletService.restoreWallet({ replaceExisting });
+      const store = useWalletStore.getState();
+      store.setPublicKey(publicKey);
+      store.setBackedUp(true);
+      await HapticsService.notificationSuccess();
+      await TTSService.speak(
+        `Welcome back. Your wallet ending in ${publicKey.slice(-4).split('').join(' ')} is restored.`
+      );
+      router.replace('/wallet');
+    } catch (err) {
+      await HapticsService.notificationError();
+      if (err instanceof WalletExistsError) {
+        SonoraAlert.alert(
+          'Replace existing wallet?',
+          'A different wallet is already on this phone. Restoring will replace it. Only continue if that wallet is backed up.',
+          [
+            { text: 'Keep current wallet', style: 'cancel' },
+            {
+              text: 'Replace wallet',
+              style: 'destructive',
+              onPress: async () => {
+                const auth = await DeviceAuthenticationService.authenticate('Confirm replacing your existing wallet');
+                if (auth.success) await restoreWithPasskey(true);
+              },
+            },
+          ]
+        );
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Could not restore with a passkey.';
+      setErrorStatus(msg);
+      await TTSService.speak(msg);
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
+  const [pinOpen, setPinOpen] = useState(false);
+  const [pinPhone, setPinPhone] = useState('');
+  const [pinValue, setPinValue] = useState('');
+  const [pinBusy, setPinBusy] = useState(false);
+
+  /** Restore with phone number + recovery PIN (no words needed). */
+  const restoreWithPin = async (replaceExisting = false) => {
+    setPinBusy(true);
+    setErrorStatus(null);
+    try {
+      await TTSService.speak('Checking your PIN. This takes a few seconds.');
+      const { publicKey } = await PinBackupService.restore({ phone: pinPhone, pin: pinValue, replaceExisting });
+      const store = useWalletStore.getState();
+      store.setPublicKey(publicKey);
+      store.setBackedUp(true);
+      setPinValue('');
+      await HapticsService.notificationSuccess();
+      await TTSService.speak(`Welcome back. Your wallet ending in ${publicKey.slice(-4).split('').join(' ')} is restored.`);
+      router.replace('/wallet');
+    } catch (err) {
+      await HapticsService.notificationError();
+      if (err instanceof WalletExistsError) {
+        SonoraAlert.alert(
+          'Replace existing wallet?',
+          'A different wallet is already on this phone. Restoring will replace it. Only continue if that wallet is backed up.',
+          [
+            { text: 'Keep current wallet', style: 'cancel' },
+            {
+              text: 'Replace wallet',
+              style: 'destructive',
+              onPress: async () => {
+                const auth = await DeviceAuthenticationService.authenticate('Confirm replacing your existing wallet');
+                if (auth.success) await restoreWithPin(true);
+              },
+            },
+          ]
+        );
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Could not restore with the recovery PIN.';
+      setErrorStatus(msg);
+      await TTSService.speak(msg);
+    } finally {
+      setPinBusy(false);
+    }
+  };
+
   const target = wordCount > 12 ? 24 : 12;
   const countLabel = wordCount === 0 ? 'No words yet' : `${wordCount} of ${target} words`;
 
@@ -125,6 +220,68 @@ export default function RestoreWalletScreen() {
     >
       <ScreenReaderAnnouncement message={announcement} />
       <ScreenHeader title="Restore wallet." showTestnet />
+      {passkeys ? (
+        <View style={styles.passkeyCard}>
+          <SText size={20} weight="800">
+            Restore with your passkey
+          </SText>
+          <SText size={16} color={colors.textBody} lineHeight={23}>
+            Make sure this phone is signed in to the same Google account, then use your fingerprint. No words needed.
+          </SText>
+          <Button
+            label={passkeyBusy ? 'Restoring…' : 'Restore with fingerprint'}
+            icon="fingerprint"
+            size="large"
+            loading={passkeyBusy}
+            onPress={() => void restoreWithPasskey()}
+          />
+        </View>
+      ) : null}
+      <View style={styles.passkeyCard}>
+        <SText size={20} weight="800">
+          Restore with recovery PIN
+        </SText>
+        <SText size={16} color={colors.textBody} lineHeight={23}>
+          Use the phone number and PIN you chose when you set up your recovery PIN.
+        </SText>
+        {pinOpen ? (
+          <>
+            <TextInput
+              value={pinPhone}
+              onChangeText={setPinPhone}
+              keyboardType="phone-pad"
+              autoComplete="tel"
+              placeholder="Phone number"
+              placeholderTextColor={colors.secondary}
+              accessibilityLabel="Phone number used for your recovery PIN"
+              style={styles.pinInput}
+            />
+            <TextInput
+              value={pinValue}
+              onChangeText={setPinValue}
+              keyboardType="number-pad"
+              secureTextEntry
+              importantForAutofill="no"
+              placeholder="Recovery PIN"
+              placeholderTextColor={colors.secondary}
+              accessibilityLabel="Recovery PIN"
+              style={styles.pinInput}
+            />
+            <Button
+              label={pinBusy ? 'Restoring…' : 'Restore with PIN'}
+              icon="lock"
+              size="large"
+              loading={pinBusy}
+              onPress={() => void restoreWithPin()}
+            />
+          </>
+        ) : (
+          <Button label="Use recovery PIN" variant="secondary" icon="lock" onPress={() => setPinOpen(true)} />
+        )}
+      </View>
+      <SText size={14} weight="700" tracking={1.2} color={colors.secondary} accessibilityRole="header">
+        OR TYPE YOUR 24 WORDS
+      </SText>
       <SText size={18} color={colors.textBody} lineHeight={27}>
         Type or paste your 12 or 24 recovery words, separated by spaces. They never leave this phone.
       </SText>
@@ -180,6 +337,25 @@ export default function RestoreWalletScreen() {
 }
 
 const styles = StyleSheet.create({
+  pinInput: {
+    minHeight: 56,
+    borderRadius: 16,
+    borderWidth: 2,
+    borderColor: colors.black,
+    backgroundColor: colors.white,
+    paddingHorizontal: 14,
+    fontSize: 20,
+    color: colors.black,
+    fontFamily: 'Inter_600SemiBold',
+  },
+  passkeyCard: {
+    gap: 12,
+    padding: 18,
+    borderRadius: 22,
+    backgroundColor: colors.white,
+    borderWidth: 2,
+    borderColor: colors.black,
+  },
   flex: { flex: 1 },
   footer: { paddingHorizontal: 20, paddingBottom: 16, paddingTop: 8 },
   row10: { flexDirection: 'row', gap: 10 },

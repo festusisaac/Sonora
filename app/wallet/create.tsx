@@ -212,8 +212,14 @@ export default function CreateWalletScreen() {
             label={canVerify ? 'Verify recovery phrase' : 'Hear all 6 groups to verify'}
             size="large"
             disabled={!canVerify || isLoading}
-            accessibilityHint="Opens a short 3-question check that you saved your words"
+            accessibilityHint="Optional: a short 3-question check that you saved your words"
             onPress={() => void handleProceedToVerification()}
+          />
+          <Button
+            label="Done for now"
+            variant="secondary"
+            accessibilityHint="Leaves without the word check. You can come back any time from Settings."
+            onPress={() => router.dismissTo('/')}
           />
         </View>
       }
@@ -370,7 +376,7 @@ export default function CreateWalletScreen() {
 
 const styles = StyleSheet.create({
   content: { gap: 18 },
-  footer: { paddingHorizontal: 20, paddingBottom: 16, paddingTop: 8 },
+  footer: { paddingHorizontal: 20, paddingBottom: 16, paddingTop: 8, gap: 10 },
   pressed: { opacity: 0.75 },
   titleCol: { gap: 8 },
   lockedCard: { gap: 12 },

@@ -48,6 +48,18 @@ export interface AppConfig {
   isTestnet: boolean;
   aiGatewayUrl: string;
   aiGatewayToken: string;
+  /** Domain that hosts .well-known/assetlinks.json for SONORA passkeys. */
+  passkeyRpId: string;
+}
+
+function resolvePasskeyRpId(): string {
+  const explicit = process.env.EXPO_PUBLIC_PASSKEY_RP_ID?.trim();
+  if (explicit) return explicit;
+  const gateway = process.env.EXPO_PUBLIC_AI_GATEWAY_URL?.trim();
+  if (gateway && gateway.startsWith('https://')) {
+    return gateway.replace(/^https:\/\//, '').split('/')[0].split(':')[0];
+  }
+  return 'sonora-ai-gateway.vercel.app';
 }
 
 export const ENV: AppConfig = {
@@ -65,4 +77,5 @@ export const ENV: AppConfig = {
   aiGatewayToken:
     process.env.EXPO_PUBLIC_AI_GATEWAY_TOKEN ||
     'sonora_dev_secret_auth_token_replace_in_prod',
+  passkeyRpId: resolvePasskeyRpId(),
 };
