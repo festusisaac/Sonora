@@ -24,6 +24,8 @@ import { ReceiptService, ReceiptData } from '../receipts/receiptService';
 import { LanguageService } from '../i18n/language';
 import { VoicePrefs } from '../preferences/voicePreferences';
 import { say } from '../i18n/phrases';
+import { ContactService } from '../contacts/contactService';
+import type { ClipboardPaymentCandidate } from '../clipboard/clipboardAddressDetector';
 
 export type NavigationTarget =
   | string
@@ -63,9 +65,108 @@ export class SonoraAIOrchestrator {
   private workflowGeneration = 0;
   /** Money details waiting for "read aloud" / "screen only". */
   private pendingPrivateText: string | null = null;
+  /** An address the user copied in another app, waiting for "yes, send" / "no". */
+  private pendingClipboardOffer: (ClipboardPaymentCandidate & { recipientName?: string }) | null = null;
+  private clipboardOfferDialogId: number | null = null;
 
   private constructor() {
     this.contextManager = new ConversationContextManager();
+  }
+
+  /** True while a payment, contact choice or other question is in progress. */
+  public isBusy(): boolean {
+    const step = this.contextManager.getStep();
+    return (
+      step !== 'idle' ||
+      this.pendingPrivateText !== null ||
+      this.pendingClipboardOffer !== null ||
+      VoiceBackupService.hasActivePhraseSession() ||
+      VoiceBackupService.hasActiveVerifySession()
+    );
+  }
+
+  /**
+   * Remembers a copied payment address and returns the question to ask about it.
+   * Nothing is sent: accepting only starts a normal payment draft (review + fingerprint).
+   */
+  public async prepareClipboardOffer(
+    candidate: ClipboardPaymentCandidate
+  ): Promise<{ title: string; message: string }> {
+    let recipientName: string | undefined;
+    try {
+      const contacts = await ContactService.getContacts();
+      recipientName = contacts.find(
+        (c) => c.address === candidate.destination || c.federationAddress === candidate.destination
+      )?.name;
+    } catch {
+      // Contacts are optional here
+    }
+    this.pendingClipboardOffer = { ...candidate, recipientName };
+
+    const who = candidate.isFederation
+      ? candidate.destination.replace('*', ' star ').replace(/\./g, ' dot ')
+      : `an address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(candidate.destination, 4)}`;
+    const saved = recipientName ? `, saved as ${recipientName}` : '';
+    const amount = candidate.amount
+      ? ` It asks for ${ProactiveGuidance.formatExactAmountForSpeech(candidate.amount, candidate.assetCode)}.`
+      : '';
+    return {
+      title: 'Send money to the address you copied?',
+      message: `I found ${who}${saved} on your clipboard.${amount} Make sure it is the address you were given. Say yes to send money to it, or say no.`,
+    };
+  }
+
+  public setClipboardOfferDialog(id: number | null): void {
+    this.clipboardOfferDialogId = id;
+  }
+
+  /** Closes the on-screen question when it was answered by voice. */
+  private closeClipboardOfferDialog(): void {
+    if (this.clipboardOfferDialogId === null) return;
+    const id = this.clipboardOfferDialogId;
+    this.clipboardOfferDialogId = null;
+    // Imported lazily so the orchestrator stays free of UI imports in tests
+    void import('../../components/sonora/Dialog').then(({ SonoraAlert }) => SonoraAlert.dismiss(id)).catch(() => {});
+  }
+
+  public declineClipboardOffer(): void {
+    this.pendingClipboardOffer = null;
+    this.closeClipboardOfferDialog();
+  }
+
+  /** Starts a payment draft to the copied address. `amount` may come from "send 10 XLM". */
+  public async acceptClipboardOffer(amount?: string): Promise<AIResponse> {
+    const offer = this.pendingClipboardOffer;
+    this.pendingClipboardOffer = null;
+    this.closeClipboardOfferDialog();
+    if (!offer) {
+      return await this.speakAndReturn('That copied address is no longer waiting. Copy it again and reopen SONORA.', 'unknown');
+    }
+    const effectivePublicKey = useWalletStore.getState().publicKey;
+    this.contextManager.startPaymentWorkflow({
+      recipient: offer.destination,
+      recipientName: offer.recipientName,
+      amount: amount || offer.amount,
+      asset: offer.assetCode,
+      memo: offer.memo,
+    });
+    if (amount || offer.amount) {
+      return await this.executePaymentPreparation(effectivePublicKey);
+    }
+    const name = offer.recipientName
+      ? offer.recipientName
+      : offer.isFederation
+        ? offer.destination
+        : `the address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(offer.destination, 4)}`;
+    const prompt = `Sending to ${name}. How much would you like to send?`;
+    useAIStore.getState().setWorkflowStep('collecting_payment_details');
+    await this.speak(prompt);
+    return {
+      text: prompt,
+      intent: 'send_payment',
+      workflowState: 'collecting_payment_details',
+      suggestedQuickReplies: ['5 XLM', '10 XLM', 'Cancel'],
+    };
   }
 
   public setCurrentScreen(screen: string): void {
@@ -154,6 +255,31 @@ export class SonoraAIOrchestrator {
           return await this.showOnScreenOnly(pending, 'check_balance');
         }
         this.pendingPrivateText = null; // anything else moves on
+      }
+
+      // Answer to "Send money to the address you copied?"
+      if (this.pendingClipboardOffer) {
+        const lower = input.toLowerCase().replace(/[.!,?]/g, '').trim();
+        const saysNo =
+          resolution.intent === 'cancel' ||
+          /^(no|nope|nah|not now|no thanks|no thank you|skip|later|leave it|don'?t|do not|no o)\b/.test(lower);
+        if (saysNo) {
+          this.declineClipboardOffer();
+          return await this.speakAndReturn('Okay. I will not use that address.', 'cancel');
+        }
+        const otherRecipient =
+          resolution.intent === 'send_payment' &&
+          resolution.entities.recipient &&
+          resolution.entities.recipient !== this.pendingClipboardOffer.destination;
+        if (
+          !otherRecipient &&
+          (resolution.intent === 'affirm' ||
+            resolution.intent === 'confirm_payment' ||
+            resolution.intent === 'send_payment')
+        ) {
+          return await this.acceptClipboardOffer(resolution.entities.amount);
+        }
+        this.declineClipboardOffer(); // anything else moves on
       }
 
       // Active Hands-Free Voice Recovery Phrase Session (/wallet/create)

@@ -4,6 +4,7 @@ import { router } from 'expo-router';
 import { Screen, SText } from '../../src/components/sonora/Primitives';
 import { Button } from '../../src/components/sonora/Button';
 import { Icon } from '../../src/components/sonora/Icon';
+import { SonoraLogo } from '../../src/components/sonora/Logo';
 import { TTSService } from '../../src/services/speech/tts';
 import { VoiceLoop } from '../../src/services/speech/voiceLoop';
 import { ScreenReaderService } from '../../src/services/accessibility/screenReader';
@@ -30,9 +31,7 @@ export default function WelcomeScreen() {
   return (
     <Screen scroll={false} contentStyle={styles.content}>
       <View style={styles.top}>
-        <SText size={18} weight="800" tracking={2.9} accessibilityRole="header">
-          SONORA
-        </SText>
+        <SonoraLogo size={30} accessibilityLabel="Welcome to SONORA" accessibilityRole="header" />
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Hear this screen read aloud"

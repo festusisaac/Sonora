@@ -22,8 +22,9 @@
       "package": "com.sonora.wallet",
       "versionCode": 1,
       "adaptiveIcon": {
-        "backgroundColor": "#0F172A",
-        "foregroundImage": "./assets/android-icon-foreground.png"
+        "backgroundColor": "#171717",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
       "permissions": [
@@ -65,7 +66,16 @@
         }
       ],
       "expo-web-browser",
-      "expo-font"
+      "expo-font",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#171717",
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 132,
+          "resizeMode": "contain"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true
@@ -79,6 +89,9 @@
       "eas": {
         "projectId": "77e18f62-2f6f-4ba2-88bc-1942d8136d91"
       }
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
     }
   }
 }

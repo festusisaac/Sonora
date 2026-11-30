@@ -14,12 +14,15 @@ export interface VoicePreferences {
   continuousListening: boolean;
   hapticsEnabled: boolean;
   speakMoney: SpeakMoneyMode;
+  /** Offer to pay a Stellar address the user copied in another app. */
+  clipboardSuggestions: boolean;
 }
 
 const DEFAULTS: VoicePreferences = {
   continuousListening: true,
   hapticsEnabled: true,
   speakMoney: 'always',
+  clipboardSuggestions: true,
 };
 
 type Listener = (prefs: VoicePreferences) => void;
@@ -33,15 +36,20 @@ class VoicePreferencesStore {
   }
 
   public async restore(): Promise<void> {
-    const [continuousListening, hapticsEnabled, speakMoney] = await Promise.all([
+    const [continuousListening, hapticsEnabled, speakMoney, clipboardSuggestions] = await Promise.all([
       LocalPreferencesService.getPreference<boolean>(PREFERENCE_KEYS.continuousListening, DEFAULTS.continuousListening),
       LocalPreferencesService.getPreference<boolean>(PREFERENCE_KEYS.hapticsEnabled, DEFAULTS.hapticsEnabled),
       LocalPreferencesService.getPreference<string>(PREFERENCE_KEYS.speakMoney, DEFAULTS.speakMoney),
+      LocalPreferencesService.getPreference<boolean>(
+        PREFERENCE_KEYS.clipboardSuggestions,
+        DEFAULTS.clipboardSuggestions
+      ),
     ]);
     this.prefs = {
       continuousListening: Boolean(continuousListening),
       hapticsEnabled: Boolean(hapticsEnabled),
       speakMoney: speakMoney === 'ask' || speakMoney === 'screen' ? speakMoney : 'always',
+      clipboardSuggestions: Boolean(clipboardSuggestions),
     };
     this.emit();
   }
@@ -53,6 +61,7 @@ class VoicePreferencesStore {
       continuousListening: PREFERENCE_KEYS.continuousListening,
       hapticsEnabled: PREFERENCE_KEYS.hapticsEnabled,
       speakMoney: PREFERENCE_KEYS.speakMoney,
+      clipboardSuggestions: PREFERENCE_KEYS.clipboardSuggestions,
     }[key];
     await LocalPreferencesService.setPreference(storageKey, value);
   }

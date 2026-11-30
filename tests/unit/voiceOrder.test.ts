@@ -43,3 +43,28 @@ describe('Voice order: ElevenLabs first, TalkBack as fallback', () => {
     expect(Speech.speak).toHaveBeenCalled();
   });
 });
+
+describe('A slow voice check never switches to the fallback voice', () => {
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+    jest.useRealTimers();
+    (TTSService as unknown as { isGatewayTTSAvailable: boolean | null }).isGatewayTTSAvailable = null;
+  });
+
+  test('when the status check times out, ElevenLabs is still tried', async () => {
+    jest.useFakeTimers();
+    // A gateway that answers too slowly: the request only ends when aborted
+    global.fetch = jest.fn(
+      (_url: string, init?: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        })
+    ) as never;
+    (createAudioPlayer as jest.Mock).mockClear();
+    void TTSService.speak('Slow network hello');
+    await jest.advanceTimersByTimeAsync(4100);
+    expect(createAudioPlayer).toHaveBeenCalled();
+    await TTSService.stop();
+  });
+});

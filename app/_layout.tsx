@@ -22,9 +22,17 @@ import { ScreenReaderService } from '../src/services/accessibility/screenReader'
 import { SonoraAIOrchestrator } from '../src/services/ai/SonoraAIOrchestrator';
 import { VoicePrefs } from '../src/services/preferences/voicePreferences';
 import { HapticsService } from '../src/services/device/haptics';
+import { TTSService } from '../src/services/speech/tts';
 import { DialogHost } from '../src/components/sonora/Dialog';
+import { useClipboardPaymentOffer } from '../src/hooks/useClipboardPaymentOffer';
 import * as Network from 'expo-network';
 import { useAIStore } from '../src/store/aiStore';
+
+/** Offers to pay a Stellar address the user copied in another app. */
+function ClipboardOfferGate() {
+  useClipboardPaymentOffer();
+  return null;
+}
 
 /** Sends the user to /unlock whenever the wallet is locked. */
 function AppLockGate() {
@@ -78,6 +86,8 @@ export default function RootLayout() {
     void SonoraAIOrchestrator.restorePreferences().catch(() => {});
     const unsubscribe = VoicePrefs.subscribe((prefs) => HapticsService.setEnabled(prefs.hapticsEnabled));
     void VoicePrefs.restore().catch(() => {});
+    // Check the ElevenLabs voice early, so the welcome sentence already uses it
+    TTSService.warmUp();
 
     // Offline voice state: shown on the orb, and spoken once when the connection drops
     const applyNetwork = (state: Network.NetworkState) => {
@@ -106,6 +116,7 @@ export default function RootLayout() {
         <ThemeProvider>
           <StatusBar style="dark" />
           <AppLockGate />
+          <ClipboardOfferGate />
           <Stack
             screenOptions={{
               headerShown: false,

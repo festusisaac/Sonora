@@ -58,7 +58,8 @@ export class TTSService {
   private static currentPlayer: AudioPlayer | null = null;
   private static isGatewayTTSAvailable: boolean | null = null;
   private static lastHealthCheck = 0;
-  private static readonly ELEVENLABS_LOAD_TIMEOUT_MS = 5000;
+  // Generous for mobile data and a hosted gateway that may be waking up
+  private static readonly ELEVENLABS_LOAD_TIMEOUT_MS = 8000;
 
   private static speakGeneration = 0;
   private static pending: PendingSpeech | null = null;
@@ -168,22 +169,31 @@ export class TTSService {
   }
 
   /**
-   * Checks whether the AI Gateway's ElevenLabs service is available with a 1.2s timeout
+   * Checks whether the AI Gateway's ElevenLabs voice is available.
+   *
+   * On mobile data, or while the hosted gateway wakes up, this answer can take a few
+   * seconds. A SLOW answer must never switch SONORA to the fallback voice, so:
+   * - a timeout counts as "try ElevenLabs anyway" (the audio has its own load timeout);
+   * - only a clear "not configured" or an unreachable gateway counts as unavailable;
+   * - "available" is remembered for 5 minutes, "unavailable" for only 15 seconds.
    */
   private static async checkGatewayTTSAvailability(): Promise<boolean> {
     const now = Date.now();
-    if (this.isGatewayTTSAvailable !== null && now - this.lastHealthCheck < 30000) {
+    const ttl = this.isGatewayTTSAvailable ? 5 * 60_000 : 15_000;
+    if (this.isGatewayTTSAvailable !== null && now - this.lastHealthCheck < ttl) {
       return this.isGatewayTTSAvailable;
     }
 
+    let timedOut = false;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 4000);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 1200);
       const res = await fetch(`${ENV.aiGatewayUrl}/v1/tts/status`, {
         signal: controller.signal,
       });
-      clearTimeout(timeoutId);
-
       if (res.ok) {
         const data = await res.json();
         this.isGatewayTTSAvailable = Boolean(data.configured);
@@ -191,11 +201,22 @@ export class TTSService {
         this.isGatewayTTSAvailable = false;
       }
     } catch {
+      if (timedOut) {
+        // Slow, not down: try ElevenLabs, but check again next time
+        return true;
+      }
       this.isGatewayTTSAvailable = false;
+    } finally {
+      clearTimeout(timeoutId);
     }
 
     this.lastHealthCheck = now;
     return this.isGatewayTTSAvailable;
+  }
+
+  /** Checks the voice service early (e.g. at app start) so the first sentence uses ElevenLabs. */
+  public static warmUp(): void {
+    void this.checkGatewayTTSAvailability().catch(() => {});
   }
 
   /** Rough spoken duration estimate used for screen-reader announcements and safety timers. */

@@ -26,6 +26,7 @@ interface DialogState {
   queue: DialogRequest[];
   push: (req: Omit<DialogRequest, 'id'>) => void;
   shift: () => void;
+  remove: (id: number) => void;
 }
 
 let nextId = 1;
@@ -34,6 +35,7 @@ const useDialogStore = create<DialogState>((set) => ({
   queue: [],
   push: (req) => set((s) => ({ queue: [...s.queue, { ...req, id: nextId++ }] })),
   shift: () => set((s) => ({ queue: s.queue.slice(1) })),
+  remove: (id) => set((s) => ({ queue: s.queue.filter((r) => r.id !== id) })),
 }));
 
 /**
@@ -47,12 +49,19 @@ const useDialogStore = create<DialogState>((set) => ({
  * - The Android back button chooses the safe option, never the destructive one.
  */
 export const SonoraAlert = {
-  alert(title: string, message?: string, buttons?: DialogButton[]): void {
+  /** Shows a dialog. Returns its id, so it can be closed when the user answers by voice. */
+  alert(title: string, message?: string, buttons?: DialogButton[]): number {
+    const id = nextId;
     useDialogStore.getState().push({
       title,
       message,
       buttons: buttons && buttons.length ? buttons : [{ text: 'OK' }],
     });
+    return id;
+  },
+  /** Closes a dialog without running any button (the choice was made another way). */
+  dismiss(id: number): void {
+    useDialogStore.getState().remove(id);
   },
 };
 

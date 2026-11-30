@@ -301,7 +301,6 @@ export default function SettingsScreen() {
         <Row
           title="Continuous conversation"
           detail="Keep listening after I reply"
-          last
           value={
             <Toggle
               label="Continuous conversation"
@@ -309,6 +308,25 @@ export default function SettingsScreen() {
               onChange={(v) => {
                 void VoicePrefs.set('continuousListening', v);
                 void confirm(v ? 'I will keep listening after I reply.' : 'Tap Talk each time you want to speak.');
+              }}
+            />
+          }
+        />
+        <Row
+          title="Copied addresses"
+          detail="When you open SONORA, offer to pay a Stellar address you copied"
+          last
+          value={
+            <Toggle
+              label="Offer to pay copied addresses"
+              value={prefs.clipboardSuggestions}
+              onChange={(v) => {
+                void VoicePrefs.set('clipboardSuggestions', v);
+                void confirm(
+                  v
+                    ? 'When you copy a Stellar address and open SONORA, I will ask if you want to send money to it.'
+                    : 'I will not look at addresses you copy.'
+                );
               }}
             />
           }

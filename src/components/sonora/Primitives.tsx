@@ -18,6 +18,7 @@ import { highContrastTextOverride } from '../../theme/highContrast';
 import { useAppTheme } from '../../providers/ThemeProvider';
 import { HapticsService } from '../../services/device/haptics';
 import { Icon, IconName } from './Icon';
+import { SonoraLogo } from './Logo';
 
 /* ------------------------------------------------------------------ */
 /* Text                                                                */
@@ -155,9 +156,7 @@ export const IconSquareButton: React.FC<{
 export const BrandHeader: React.FC<{ right?: React.ReactNode; size?: number }> = ({ right, size = 20 }) => (
   <View style={styles.brandHeader}>
     <View style={styles.row10}>
-      <SText size={size} weight="800" tracking={size * 0.16} accessibilityRole="header">
-        SONORA
-      </SText>
+      <SonoraLogo size={Math.round(size * 1.5)} accessibilityRole="header" />
       <TestnetBadge />
     </View>
     {right}
