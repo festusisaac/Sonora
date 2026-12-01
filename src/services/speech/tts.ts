@@ -17,7 +17,8 @@ export interface TTSOptions {
 export type SpeechEndReason = 'completed' | 'stopped' | 'error';
 
 export interface SpeechListener {
-  onStart?: () => void;
+  /** `text` is what SONORA is about to say (used to filter her echo from the microphone). */
+  onStart?: (text: string) => void;
   onEnd?: (reason: SpeechEndReason) => void;
 }
 
@@ -101,10 +102,10 @@ export class TTSService {
     return Boolean(last && last.text === text && Date.now() - last.at < withinMs);
   }
 
-  private static emitStart(): void {
+  private static emitStart(text: string): void {
     this.listeners.forEach((l) => {
       try {
-        l.onStart?.();
+        l.onStart?.(text);
       } catch {
         // ignore
       }
@@ -260,7 +261,7 @@ export class TTSService {
       };
 
       this.pending = { gen, finish };
-      this.emitStart();
+      this.emitStart(text);
 
       // Safety net: never leave the app "speaking" forever if a native callback is lost.
       const safetyMs =

@@ -5,7 +5,7 @@ import { useWalletStore } from '../store/walletStore';
 import { SonoraAIOrchestrator } from '../services/ai/SonoraAIOrchestrator';
 import { IntentResolver } from '../services/ai/intentResolver';
 import { TTSService } from '../services/speech/tts';
-import { VoiceLoop } from '../services/speech/voiceLoop';
+import { VoiceLoop, type PhraseMeta } from '../services/speech/voiceLoop';
 import { HapticsService } from '../services/device/haptics';
 
 export function useSonoraAssistant() {
@@ -24,10 +24,17 @@ export function useSonoraAssistant() {
   const pathname = usePathname();
   // Prevent concurrent duplicate processing of normal phrases
   const isProcessingInputRef = useRef(false);
+  const processingRef = useRef<Promise<unknown> | null>(null);
 
-  const processUserInput = useCallback(async (input: string) => {
+  const processUserInput = useCallback(async (input: string, meta?: PhraseMeta) => {
     if (!input || !input.trim()) return;
     const orchestrator = SonoraAIOrchestrator.getInstance();
+
+    // The user talked over SONORA: her reply was stopped, so let that reply finish
+    // winding down (briefly), then handle the new request instead of dropping it
+    if (meta?.bargeIn && isProcessingInputRef.current && processingRef.current) {
+      await Promise.race([processingRef.current, new Promise((r) => setTimeout(r, 2500))]);
+    }
 
     if (isProcessingInputRef.current) {
       // "Stop" and "Cancel" must ALWAYS work, even while SONORA is still thinking.
@@ -46,22 +53,27 @@ export function useSonoraAssistant() {
     }
 
     isProcessingInputRef.current = true;
-    try {
+    const run = (async () => {
       await HapticsService.impactLight();
       const latestPublicKey = useWalletStore.getState().publicKey;
       const response = await orchestrator.processUserInput(input, latestPublicKey);
       // Quick-reply buttons on the Assistant screen follow the latest reply
       useAIStore.getState().setSuggestedQuickReplies(response?.suggestedQuickReplies ?? []);
       return response;
+    })();
+    processingRef.current = run.catch(() => {});
+    try {
+      return await run;
     } finally {
       isProcessingInputRef.current = false;
+      processingRef.current = null;
     }
   }, []);
 
   // The voice loop always routes phrases to the latest handler
   useEffect(() => {
-    VoiceLoop.init(async (phrase) => {
-      await processUserInput(phrase);
+    VoiceLoop.init(async (phrase, meta) => {
+      await processUserInput(phrase, meta);
     });
   }, [processUserInput]);
 

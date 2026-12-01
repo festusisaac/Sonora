@@ -1,0 +1,111 @@
+import { ExpoSpeechRecognitionModule } from 'expo-speech-recognition';
+import { removeEcho, shouldInterrupt } from '../../src/services/speech/bargeIn';
+import { VoiceLoop } from '../../src/services/speech/voiceLoop';
+import { TTSService } from '../../src/services/speech/tts';
+import { VoicePrefs } from '../../src/services/preferences/voicePreferences';
+
+const SAYING = 'Your balance is ten thousand lumens. Say send money, or say cancel to stop.';
+const speaking = { spokenTexts: [SAYING], stillSpeaking: true };
+const justStopped = { spokenTexts: [SAYING], stillSpeaking: false };
+
+describe('Telling the user apart from SONORA\'s echo', () => {
+  test('SONORA\'s own words are ignored', () => {
+    expect(removeEcho('your balance is ten thousand', speaking)).toBeNull();
+    expect(removeEcho('Balance is ten thousand lumens.', justStopped)).toBeNull();
+    expect(removeEcho('lumens', speaking)).toBeNull();
+  });
+
+  test('the user\'s words are kept, with her echo cut off the front', () => {
+    expect(removeEcho('check my history', speaking)).toBe('check my history');
+    expect(removeEcho('ten thousand lumens check my history', speaking)).toBe('check my history');
+    expect(removeEcho('send 5 to amina', speaking)).toBe('send 5 to amina');
+  });
+
+  test('a one-word answer right after she stops is the user\'s', () => {
+    expect(removeEcho('send', justStopped)).toBe('send');
+    expect(removeEcho('yes', justStopped)).toBe('yes');
+  });
+
+  test('stop words always stop her, but her own "cancel" never cancels anything', () => {
+    expect(removeEcho('stop', speaking)).toBe('stop');
+    expect(removeEcho('cancel', speaking)).toBe('stop');
+    expect(removeEcho('cancel', justStopped)).toBe('cancel');
+    expect(removeEcho('wait', speaking)).toBe('wait');
+  });
+
+  test('she is cut off by a stop word or two of the user\'s own words, not by her echo', () => {
+    expect(shouldInterrupt('stop', speaking)).toBe(true);
+    expect(shouldInterrupt('hold on', speaking)).toBe(true);
+    expect(shouldInterrupt('check my', speaking)).toBe(true);
+    expect(shouldInterrupt('your balance is', speaking)).toBe(false);
+    expect(shouldInterrupt('check', speaking)).toBe(false);
+  });
+});
+
+describe('Talking over SONORA', () => {
+  type Listener = (event?: unknown) => void;
+  const listeners: Record<string, Listener> = {};
+  const phrases: [string, unknown][] = [];
+  let talking = false;
+  const emitStart = (text: string) => {
+    talking = true;
+    (TTSService as unknown as { emitStart(t: string): void }).emitStart(text);
+  };
+  const result = (transcript: string, isFinal = true) =>
+    listeners.result?.({ isFinal, results: [{ transcript }] });
+
+  beforeEach(async () => {
+    jest.useFakeTimers();
+    VoicePrefs.__reset();
+    talking = false;
+    phrases.length = 0;
+    (ExpoSpeechRecognitionModule.addListener as jest.Mock).mockImplementation((name: string, cb: Listener) => {
+      listeners[name] = cb;
+      return { remove: jest.fn() };
+    });
+    (ExpoSpeechRecognitionModule.stop as jest.Mock).mockClear();
+    jest.spyOn(TTSService, 'isActive').mockImplementation(() => talking);
+    jest.spyOn(TTSService, 'stop').mockImplementation(async () => {
+      talking = false;
+    });
+    VoiceLoop.init(async (p, meta) => {
+      phrases.push([p, meta]);
+    });
+    await VoiceLoop.start();
+  });
+
+  afterEach(async () => {
+    await VoiceLoop.stop();
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  test('the microphone stays open while she speaks', () => {
+    emitStart(SAYING);
+    expect(VoiceLoop.isListening()).toBe(true);
+    expect(ExpoSpeechRecognitionModule.stop).not.toHaveBeenCalled();
+  });
+
+  test('her echo is ignored and does not stop her', async () => {
+    emitStart(SAYING);
+    result('your balance is ten', false);
+    await result('your balance is ten thousand lumens');
+    expect(TTSService.stop).not.toHaveBeenCalled();
+    expect(phrases).toHaveLength(0);
+  });
+
+  test('the user\'s words stop her at once and are handled', async () => {
+    emitStart(SAYING);
+    result('check my', false);
+    expect(TTSService.stop).toHaveBeenCalled();
+    await result('ten thousand check my history');
+    expect(phrases).toEqual([['check my history', { bargeIn: true }]]);
+  });
+
+  test('with "Interrupt by talking" off, the microphone pauses while she speaks', async () => {
+    await VoicePrefs.set('interruptByVoice', false);
+    emitStart(SAYING);
+    expect(ExpoSpeechRecognitionModule.stop).toHaveBeenCalled();
+    expect(VoiceLoop.isListening()).toBe(false);
+  });
+});

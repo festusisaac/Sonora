@@ -74,4 +74,5 @@ export const PREFERENCE_KEYS = {
   hapticsEnabled: 'haptics_enabled',
   speakMoney: 'speak_money',
   clipboardSuggestions: 'clipboard_suggestions',
+  interruptByVoice: 'interrupt_by_voice',
 } as const;

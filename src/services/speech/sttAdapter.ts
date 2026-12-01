@@ -12,7 +12,9 @@ export interface ISpeechToTextAdapter {
   startListening(
     onResult: (phrase: string) => void,
     onError: (error: Error) => void,
-    onEnd?: () => void
+    onEnd?: () => void,
+    /** Words heard so far, before the phrase is finished (used to interrupt SONORA). */
+    onPartial?: (partial: string) => void
   ): Promise<void>;
   stopListening(): Promise<void>;
   getName(): string;
@@ -47,7 +49,8 @@ export class NativeSpeechToTextAdapter implements ISpeechToTextAdapter {
   async startListening(
     onResult: (phrase: string) => void,
     onError: (error: Error) => void,
-    onEnd?: () => void
+    onEnd?: () => void,
+    onPartial?: (partial: string) => void
   ): Promise<void> {
     try {
       const permission =
@@ -67,9 +70,10 @@ export class NativeSpeechToTextAdapter implements ISpeechToTextAdapter {
         (event) => {
           if (event.results && event.results.length > 0) {
             const transcript = event.results[0]?.transcript || '';
-            if (transcript.trim().length > 0) {
-              onResult(transcript);
-            }
+            if (transcript.trim().length === 0) return;
+            // isFinal is missing on some engines: treat that as a finished phrase
+            if (event.isFinal === false) onPartial?.(transcript);
+            else onResult(transcript);
           }
         }
       );
@@ -93,7 +97,8 @@ export class NativeSpeechToTextAdapter implements ISpeechToTextAdapter {
 
       ExpoSpeechRecognitionModule.start({
         lang: LanguageService.speechLocale(),
-        interimResults: false,
+        // Partial words let the user interrupt SONORA as soon as they start talking
+        interimResults: true,
         maxAlternatives: 1,
         continuous: true,
       });

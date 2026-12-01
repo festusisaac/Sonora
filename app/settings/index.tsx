@@ -313,6 +313,24 @@ export default function SettingsScreen() {
           }
         />
         <Row
+          title="Interrupt by talking"
+          detail="Talk over me while I am speaking, and I will stop and listen"
+          value={
+            <Toggle
+              label="Interrupt by talking"
+              value={prefs.interruptByVoice}
+              onChange={(v) => {
+                void VoicePrefs.set('interruptByVoice', v);
+                void confirm(
+                  v
+                    ? 'You can now talk over me. I will stop and listen. This needs Continuous conversation on.'
+                    : 'I will finish speaking before I listen. You can still tap Talk to stop me.'
+                );
+              }}
+            />
+          }
+        />
+        <Row
           title="Copied addresses"
           detail="When you open SONORA, offer to pay a Stellar address you copied"
           last

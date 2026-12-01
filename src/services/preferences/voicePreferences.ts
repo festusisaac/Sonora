@@ -16,6 +16,8 @@ export interface VoicePreferences {
   speakMoney: SpeakMoneyMode;
   /** Offer to pay a Stellar address the user copied in another app. */
   clipboardSuggestions: boolean;
+  /** Keep the mic open while SONORA speaks so the user can talk over her. */
+  interruptByVoice: boolean;
 }
 
 const DEFAULTS: VoicePreferences = {
@@ -23,6 +25,7 @@ const DEFAULTS: VoicePreferences = {
   hapticsEnabled: true,
   speakMoney: 'always',
   clipboardSuggestions: true,
+  interruptByVoice: true,
 };
 
 type Listener = (prefs: VoicePreferences) => void;
@@ -36,7 +39,7 @@ class VoicePreferencesStore {
   }
 
   public async restore(): Promise<void> {
-    const [continuousListening, hapticsEnabled, speakMoney, clipboardSuggestions] = await Promise.all([
+    const [continuousListening, hapticsEnabled, speakMoney, clipboardSuggestions, interruptByVoice] = await Promise.all([
       LocalPreferencesService.getPreference<boolean>(PREFERENCE_KEYS.continuousListening, DEFAULTS.continuousListening),
       LocalPreferencesService.getPreference<boolean>(PREFERENCE_KEYS.hapticsEnabled, DEFAULTS.hapticsEnabled),
       LocalPreferencesService.getPreference<string>(PREFERENCE_KEYS.speakMoney, DEFAULTS.speakMoney),
@@ -44,12 +47,14 @@ class VoicePreferencesStore {
         PREFERENCE_KEYS.clipboardSuggestions,
         DEFAULTS.clipboardSuggestions
       ),
+      LocalPreferencesService.getPreference<boolean>(PREFERENCE_KEYS.interruptByVoice, DEFAULTS.interruptByVoice),
     ]);
     this.prefs = {
       continuousListening: Boolean(continuousListening),
       hapticsEnabled: Boolean(hapticsEnabled),
       speakMoney: speakMoney === 'ask' || speakMoney === 'screen' ? speakMoney : 'always',
       clipboardSuggestions: Boolean(clipboardSuggestions),
+      interruptByVoice: Boolean(interruptByVoice),
     };
     this.emit();
   }
@@ -62,6 +67,7 @@ class VoicePreferencesStore {
       hapticsEnabled: PREFERENCE_KEYS.hapticsEnabled,
       speakMoney: PREFERENCE_KEYS.speakMoney,
       clipboardSuggestions: PREFERENCE_KEYS.clipboardSuggestions,
+      interruptByVoice: PREFERENCE_KEYS.interruptByVoice,
     }[key];
     await LocalPreferencesService.setPreference(storageKey, value);
   }

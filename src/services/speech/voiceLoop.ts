@@ -4,8 +4,17 @@ import { ScreenReaderService } from '../accessibility/screenReader';
 import { HapticsService } from '../device/haptics';
 import { useAIStore } from '../../store/aiStore';
 import { VoicePrefs } from '../preferences/voicePreferences';
+import { removeEcho, shouldInterrupt, type EchoCheck } from './bargeIn';
 
-export type PhraseHandler = (phrase: string) => Promise<void>;
+export interface PhraseMeta {
+  /** The user talked over SONORA; her speech was stopped for this phrase. */
+  bargeIn?: boolean;
+}
+
+export type PhraseHandler = (phrase: string, meta?: PhraseMeta) => Promise<void>;
+
+/** How long after SONORA stops a phrase may still contain her echo (the recognizer lags). */
+const ECHO_WINDOW_MS = 2000;
 
 /**
  * VoiceLoop — the single owner of the microphone.
@@ -19,6 +28,10 @@ export type PhraseHandler = (phrase: string) => Promise<void>;
  * 4. While a system prompt is open (fingerprint, device PIN, passkey) the mic stays OFF,
  *    even when SONORA finishes speaking: starting speech recognition makes Android
  *    close the fingerprint prompt, which looked like "cancelled by user".
+ * 5. Exception to 1 ("Interrupt by talking", on by default): in continuous conversation
+ *    the mic stays open while SONORA speaks, so the user can talk over her. Her own
+ *    words are filtered out of what the mic hears (bargeIn.ts), and she stops as soon
+ *    as the user's own words come through.
  */
 class VoiceLoopController {
   private standby = false;
@@ -32,6 +45,8 @@ class VoiceLoopController {
   private consecutiveErrors = 0;
   /** Number of open system prompts (fingerprint, PIN, passkey) holding the mic off. */
   private holds = 0;
+  /** What SONORA said while the mic stayed open, to recognise her echo. */
+  private heardSpeech: { text: string; endedAt: number | null }[] = [];
 
   public init(handler: PhraseHandler): void {
     this.phraseHandler = handler;
@@ -39,13 +54,18 @@ class VoiceLoopController {
     this.initialized = true;
 
     TTSService.addListener({
-      onStart: () => {
+      onStart: (text: string) => {
         this.clearRestart();
-        if (this.listening) {
+        // Older speech that was cut short counts as finished now
+        for (const s of this.heardSpeech) if (s.endedAt === null) s.endedAt = Date.now();
+        if (this.listening && this.canInterruptByVoice()) {
+          this.heardSpeech.push({ text, endedAt: null });
+        } else if (this.listening) {
           void this.pauseMic();
         }
       },
       onEnd: () => {
+        for (const s of this.heardSpeech) if (s.endedAt === null) s.endedAt = Date.now();
         this.scheduleResume();
       },
     });
@@ -83,6 +103,36 @@ class VoiceLoopController {
     } finally {
       release();
     }
+  }
+
+  /** Talking over SONORA is only possible in continuous conversation without a screen reader. */
+  private canInterruptByVoice(): boolean {
+    return (
+      this.standby &&
+      this.holds === 0 &&
+      !ScreenReaderService.isEnabled() &&
+      VoicePrefs.get().interruptByVoice
+    );
+  }
+
+  /** SONORA's recent words that the mic may still be hearing, or null when there are none. */
+  private echoCheck(): EchoCheck | null {
+    const now = Date.now();
+    this.heardSpeech = this.heardSpeech.filter((s) => s.endedAt === null || now - s.endedAt < ECHO_WINDOW_MS);
+    if (this.heardSpeech.length === 0) return null;
+    return {
+      spokenTexts: this.heardSpeech.map((s) => s.text),
+      stillSpeaking: TTSService.isActive(),
+    };
+  }
+
+  /** The user started talking over SONORA: stop her straight away. */
+  private handlePartial(partial: string): void {
+    if (!TTSService.isActive()) return;
+    const check = this.echoCheck();
+    if (!check || !shouldInterrupt(partial, check)) return;
+    void HapticsService.selection();
+    void TTSService.stop();
   }
 
   public isHeld(): boolean {
@@ -195,7 +245,23 @@ class VoiceLoopController {
     void HapticsService.impactMedium();
 
     await adapter.startListening(
-      async (phrase: string) => {
+      async (heard: string) => {
+        // Heard while SONORA was talking (or just after): keep only the user's words
+        const check = this.echoCheck();
+        let phrase = heard;
+        let bargeIn = false;
+        if (check) {
+          const own = removeEcho(heard, check);
+          if (own === null) return; // only SONORA's own voice
+          phrase = own;
+          if (TTSService.isActive()) {
+            bargeIn = true;
+            await TTSService.stop();
+          } else {
+            bargeIn = this.heardSpeech.length > 0;
+          }
+          this.heardSpeech = [];
+        }
         this.consecutiveErrors = 0;
         if (useAIStore.getState().micStatus !== 'ok') useAIStore.getState().setMicStatus('ok');
         void HapticsService.selection();
@@ -203,14 +269,15 @@ class VoiceLoopController {
           // Push-to-talk: one phrase, then close the mic
           await this.pauseMic();
         }
-        await this.phraseHandler(phrase);
+        await this.phraseHandler(phrase, bargeIn ? { bargeIn: true } : undefined);
       },
       async (error: Error) => {
         this.handleUnexpectedStop(true, error);
       },
       () => {
         this.handleUnexpectedStop(false);
-      }
+      },
+      (partial: string) => this.handlePartial(partial)
     );
   }
 
