@@ -25,6 +25,12 @@ import { LanguageService } from '../i18n/language';
 import { VoicePrefs } from '../preferences/voicePreferences';
 import { say } from '../i18n/phrases';
 import { ContactService } from '../contacts/contactService';
+import { ScreenCommands } from './screenCommands';
+import { useContactDraftStore } from '../../store/contactDraftStore';
+import { StellarTransactionHistoryService } from '../stellar/stellarTransactionHistoryService';
+import { validateStellarAddress } from '../stellar/validation';
+import { HapticsService } from '../device/haptics';
+import * as Clipboard from 'expo-clipboard';
 import type { ClipboardPaymentCandidate } from '../clipboard/clipboardAddressDetector';
 
 export type NavigationTarget =
@@ -39,6 +45,7 @@ const WORKFLOW_ESCAPE_INTENTS: AIIntent[] = [
   'receive_funds',
   'view_history',
   'scan_qr',
+  'request_payment',
   'enable_usdc',
   'greeting',
   'save_recent_contact',
@@ -80,6 +87,7 @@ export class SonoraAIOrchestrator {
       step !== 'idle' ||
       this.pendingPrivateText !== null ||
       this.pendingClipboardOffer !== null ||
+      useContactDraftStore.getState().active ||
       VoiceBackupService.hasActivePhraseSession() ||
       VoiceBackupService.hasActiveVerifySession()
     );
@@ -169,6 +177,291 @@ export class SonoraAIOrchestrator {
     };
   }
 
+  /**
+   * "Show my QR code", "request 20 XLM", "open the scanner". Opens the right part of the
+   * screen directly instead of leaving the user to find it.
+   */
+  private async handleReceiveAndScanIntents(
+    resolution: IntentResolutionResult,
+    effectivePublicKey: string | null | undefined
+  ): Promise<AIResponse | null> {
+    const nonce = String(Date.now());
+
+    if (resolution.intent === 'scan_qr') {
+      const forContact = resolution.entities.scanPurpose === 'contact';
+      this.onNavigate?.(
+        forContact
+          ? { pathname: '/send/scan', params: { purpose: 'contact', n: nonce } }
+          : { pathname: '/send/scan', params: { n: nonce } }
+      );
+      // The scanner explains itself (or asks for the camera) as soon as it opens
+      return await this.speakAndReturn(
+        `Opening the QR code scanner${forContact ? ' to save a contact' : ''}.`,
+        'scan_qr',
+        ['Cancel']
+      );
+    }
+
+    const showQr = resolution.intent === 'receive_funds' && resolution.entities.receiveView === 'qr';
+    if (!showQr && resolution.intent !== 'request_payment') return null;
+
+    if (!effectivePublicKey) {
+      return await this.speakAndReturn(say('noWallet'), resolution.intent, ['Create Wallet']);
+    }
+
+    if (showQr) {
+      this.onNavigate?.({ pathname: '/receive', params: { view: 'qr', n: nonce } });
+      return await this.speakAndReturn(
+        `Showing your QR code. Turn the screen toward the sender so they can scan it with their Stellar wallet. Your address ends in ${ProactiveGuidance.formatAddressChecksumForSpeech(effectivePublicKey, 4)}.`,
+        'receive_funds',
+        ['Request an amount', 'Home']
+      );
+    }
+
+    const { amount, asset, memo } = resolution.entities;
+    const toolResult = await ToolDispatcher.executeToolCall(
+      {
+        id: `call-request-${nonce}`,
+        name: 'createPaymentRequest',
+        parameters: { amount, assetCode: asset || 'XLM', memo },
+      },
+      effectivePublicKey
+    );
+    if (toolResult.error) {
+      return await this.speakAndReturn(`I could not create that payment request. ${toolResult.error}`, 'request_payment');
+    }
+    this.onNavigate?.({
+      pathname: '/receive',
+      params: { request: '1', amount: amount || '', asset: asset || 'XLM', memo: memo || '', n: nonce },
+    });
+    const text = amount
+      ? `Your payment request for ${ProactiveGuidance.formatExactAmountForSpeech(amount, asset || 'XLM')}${memo ? `, with memo ${memo},` : ''} is ready. A sighted sender can scan the QR code on the screen, or double tap Share request to send it by WhatsApp or email.`
+      : 'I opened a payment request for any amount. To ask for an exact amount, say request, then the amount. For example: request 20 XLM.';
+    return await this.speakAndReturn(text, 'request_payment', ['Share request', 'Home']);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Adding a contact by voice
+  // ---------------------------------------------------------------------------
+
+  /** Starts adding a contact: opens the form and asks for whatever is missing. */
+  public async startAddContact(initial: { name?: string; address?: string } = {}): Promise<AIResponse> {
+    useContactDraftStore.getState().start(initial);
+    if (!this.currentScreen.startsWith('/contacts')) {
+      this.onNavigate?.({ pathname: '/contacts', params: { add: '1', n: String(Date.now()) } });
+    }
+    return await this.askNextContactQuestion();
+  }
+
+  /** The scanner (or another screen) found the contact's address. */
+  public async contactAddressFound(address: string): Promise<AIResponse> {
+    const draft = useContactDraftStore.getState();
+    if (!draft.active) draft.start({ address });
+    else draft.setAddress(address);
+    return await this.askNextContactQuestion();
+  }
+
+  private describeContactAddress(address: string): string {
+    return address.includes('*')
+      ? address.replace('*', ' star ').replace(/\./g, ' dot ')
+      : `the address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(address, 4)}`;
+  }
+
+  private async askNextContactQuestion(): Promise<AIResponse> {
+    const d = useContactDraftStore.getState();
+    if (d.step === 'name') {
+      const prefix = d.address ? `I have ${this.describeContactAddress(d.address)}. ` : "Let's add a contact. ";
+      return await this.speakAndReturn(`${prefix}What is the person's name?`, 'add_contact', ['Cancel']);
+    }
+    if (d.step === 'address') {
+      return await this.speakAndReturn(
+        `Now ${d.name}'s Stellar address. You do not need to spell it. Say scan, to scan their QR code. Say last sender, if ${d.name} just paid you. Say paste, if you copied their address. Or say their federation address, like amina star lobstr dot co.`,
+        'add_contact',
+        ['Scan QR', 'Last sender', 'Paste', 'Cancel']
+      );
+    }
+    return await this.speakAndReturn(
+      `Save ${d.name}, ${this.describeContactAddress(d.address)}? Say yes to save, or no.`,
+      'add_contact',
+      ['Yes, save', 'No']
+    );
+  }
+
+  /** Pulls a G-address or federation address (typed or spoken) out of what the user said. */
+  private contactAddressFromSpeech(raw: string): string | null {
+    const g = raw.match(/\bG[A-Z2-7]{55}\b/i);
+    if (g && validateStellarAddress(g[0].toUpperCase()).isValid) return g[0].toUpperCase();
+    const typed = raw.match(/([^\s*]+\*[^\s*]+\.[^\s*]+)/);
+    if (typed) return typed[1].toLowerCase();
+    const spoken = raw.match(/([a-z0-9._-]+)\s+(?:star|asterisk)\s+([a-z0-9-]+(?:\s+dot\s+[a-z0-9-]+)+)/i);
+    if (spoken) return `${spoken[1]}*${spoken[2].replace(/\s+dot\s+/gi, '.')}`.toLowerCase();
+    return null;
+  }
+
+  private cleanContactName(raw: string): string {
+    const cleaned = raw
+      .replace(/[.,!?"]/g, ' ')
+      .replace(
+        /^\s*(?:his|her|their|the)?\s*(?:name is|name's|it is|it's|its|call (?:him|her|them|it)|save (?:it|him|her|them)? ?as|add)\s+/i,
+        ''
+      )
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 40);
+    return cleaned
+      .split(' ')
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+      .join(' ');
+  }
+
+  private async handleContactDraftInput(
+    input: string,
+    resolution: IntentResolutionResult
+  ): Promise<AIResponse | null> {
+    const store = useContactDraftStore.getState();
+    const lower = input.toLowerCase().replace(/[.!,?]/g, '').trim();
+    const step = store.step;
+
+    const saysNo = /^(no|nope|nah|no thanks|don'?t|do not)$/.test(lower);
+    if (
+      resolution.intent === 'cancel' ||
+      /^(stop|never ?mind|forget it|leave it)$/.test(lower) ||
+      (saysNo && step !== 'confirm')
+    ) {
+      store.reset();
+      return await this.speakAndReturn('Okay. I did not save a contact.', 'cancel');
+    }
+
+    // Clear commands about something else end the contact conversation
+    const elsewhere: AIIntent[] = [
+      'check_balance',
+      'send_payment',
+      'receive_funds',
+      'view_history',
+      'navigate',
+      'request_payment',
+      'help',
+      'cash_out',
+      'list_contacts',
+    ];
+    // Checked only after the step's own answers ("last sender" contains "send")
+    const leaveFor = (): null => {
+      store.reset();
+      return null;
+    };
+
+    if (step === 'name') {
+      if (resolution.intent === 'scan_qr' || /\bscan\b/.test(lower)) {
+        this.onNavigate?.({ pathname: '/send/scan', params: { purpose: 'contact', n: String(Date.now()) } });
+        return await this.speakAndReturn('Opening the scanner. Point the camera at their QR code.', 'scan_qr');
+      }
+      if (elsewhere.includes(resolution.intent)) return leaveFor();
+      const name = this.cleanContactName(input);
+      if (!name || name.length < 2) {
+        return await this.speakAndReturn("I didn't catch the name. What is the person's name?", 'add_contact', ['Cancel']);
+      }
+      store.setName(name);
+      return await this.askNextContactQuestion();
+    }
+
+    if (step === 'address') {
+      if (resolution.intent === 'scan_qr' || /\b(scan|qr|camera)\b/.test(lower)) {
+        this.onNavigate?.({ pathname: '/send/scan', params: { purpose: 'contact', n: String(Date.now()) } });
+        return await this.speakAndReturn(`Opening the scanner. Point the camera at ${store.name}'s QR code.`, 'scan_qr');
+      }
+      if (/\b(last|recent|latest)\b/.test(lower) && /\b(sender|payer|person|paid|payment|one)\b/.test(lower)) {
+        const publicKey = useWalletStore.getState().publicKey;
+        if (!publicKey) return await this.speakAndReturn(say('noWallet'), 'add_contact');
+        try {
+          const page = await StellarTransactionHistoryService.getAccountPaymentHistory(publicKey, { limit: 20 });
+          const last = page.items.find((i) => i.direction === 'incoming');
+          if (!last) {
+            return await this.speakAndReturn(
+              'No one has paid this wallet yet. Say scan, paste, or their federation address.',
+              'add_contact'
+            );
+          }
+          store.setAddress(last.counterparty);
+          return await this.askNextContactQuestion();
+        } catch {
+          return await this.speakAndReturn('I could not load your recent payments. Say scan or paste instead.', 'add_contact');
+        }
+      }
+      if (/\b(paste|clipboard|copied)\b/.test(lower)) {
+        let copied = '';
+        try {
+          copied = (await Clipboard.getStringAsync()) || '';
+        } catch {
+          copied = '';
+        }
+        const fromClipboard = this.contactAddressFromSpeech(copied);
+        if (!fromClipboard) {
+          return await this.speakAndReturn(
+            'I did not find a Stellar address in what you copied. Copy their address, then say paste again, or say scan.',
+            'add_contact'
+          );
+        }
+        store.setAddress(fromClipboard);
+        return await this.askNextContactQuestion();
+      }
+      const spoken = this.contactAddressFromSpeech(input);
+      if (spoken) {
+        store.setAddress(spoken);
+        return await this.askNextContactQuestion();
+      }
+      if (elsewhere.includes(resolution.intent)) return leaveFor();
+      return await this.speakAndReturn(
+        'I did not catch an address. Say scan, last sender, paste, or a federation address like amina star lobstr dot co.',
+        'add_contact',
+        ['Scan QR', 'Last sender', 'Paste', 'Cancel']
+      );
+    }
+
+    // step === 'confirm'
+    if (/\b(change|different|wrong)\b.*\bname\b/.test(lower)) {
+      store.setName('');
+      return await this.askNextContactQuestion();
+    }
+    if (/\b(change|different|wrong)\b.*\b(address|number)\b/.test(lower)) {
+      store.setAddress('');
+      return await this.askNextContactQuestion();
+    }
+    const yes =
+      resolution.intent === 'affirm' ||
+      resolution.intent === 'confirm_payment' ||
+      /^(yes|yeah|yep|save|save it|save contact|okay|ok|correct|that's right|that is right)$/.test(lower);
+    if (yes) {
+      const { name, address } = store;
+      try {
+        const added = await ContactService.addContactFromInput(name, address);
+        store.reset();
+        void HapticsService.notificationSuccess();
+        return await this.speakAndReturn(
+          `Saved ${added.name}, address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(added.address, 4)}. You can now say: send 5 XLM to ${added.name}.`,
+          'add_contact',
+          ['Send XLM', 'List Contacts']
+        );
+      } catch (err) {
+        store.setAddress('');
+        const msg = err instanceof Error ? err.message : 'That address could not be saved.';
+        return await this.speakAndReturn(`I could not save ${name}. ${msg} Let's try the address again.`, 'add_contact');
+      }
+    }
+    if (saysNo || /^(no|wait)\b/.test(lower)) {
+      return await this.speakAndReturn(
+        'Okay, not saved yet. Say change name, change address, or cancel.',
+        'add_contact',
+        ['Change name', 'Change address', 'Cancel']
+      );
+    }
+    return await this.speakAndReturn(
+      `Say yes to save ${store.name}, or say change name, change address, or cancel.`,
+      'add_contact',
+      ['Yes, save', 'Cancel']
+    );
+  }
+
   public setCurrentScreen(screen: string): void {
     this.currentScreen = screen || '/';
   }
@@ -242,6 +535,11 @@ export class SonoraAIOrchestrator {
         return { text: '', intent: 'stop' };
       }
 
+      // Commands owned by the open screen ("allow camera" on the scanner, ...)
+      if (await ScreenCommands.tryHandle(input)) {
+        return { text: '', intent: 'general_query' };
+      }
+
       // Answer to "Read it aloud, or show it on screen only?"
       if (this.pendingPrivateText) {
         const pending = this.pendingPrivateText;
@@ -280,6 +578,12 @@ export class SonoraAIOrchestrator {
           return await this.acceptClipboardOffer(resolution.entities.amount);
         }
         this.declineClipboardOffer(); // anything else moves on
+      }
+
+      // Adding a contact by voice: name, then address, then "save?"
+      if (useContactDraftStore.getState().active) {
+        const contactReply = await this.handleContactDraftInput(input, resolution);
+        if (contactReply) return contactReply;
       }
 
       // Active Hands-Free Voice Recovery Phrase Session (/wallet/create)
@@ -351,6 +655,10 @@ export class SonoraAIOrchestrator {
       // Contacts and receipts: precise commands, handled locally (online or offline)
       const quick = await this.handleContactAndReceiptIntents(resolution, input, effectivePublicKey);
       if (quick) return quick;
+
+      // QR code, scanner and payment requests: precise screen commands, handled locally
+      const screenCommand = await this.handleReceiveAndScanIntents(resolution, effectivePublicKey);
+      if (screenCommand) return screenCommand;
 
       const currentStep = this.contextManager.getStep();
       const inPaymentWorkflow =
@@ -761,31 +1069,7 @@ export class SonoraAIOrchestrator {
     }
 
     if (resolution.intent === 'add_contact') {
-      if (!e.contactAddress) {
-        this.onNavigate?.('/contacts');
-        return await this.speakAndReturn(
-          'Opening contacts. The easiest way is to scan their QR code, or say: add contact, their name, then their federation address, like amina star example dot com. After someone pays you, you can also say: save sender as, and their name.',
-          'add_contact',
-          ['Scan Contact QR', 'Save Last Sender']
-        );
-      }
-      if (!e.contactName) {
-        return await this.speakAndReturn(
-          'I heard the address, but not a name. Say: add contact, the name, then the address.',
-          'add_contact'
-        );
-      }
-      const call: AIToolCall = {
-        id: `call-add-${Date.now()}`,
-        name: 'addContact',
-        parameters: { name: e.contactName, address: e.contactAddress },
-      };
-      const result = await ToolDispatcher.executeToolCall(call, effectivePublicKey);
-      const outcome = await this.handleToolCall(call, result, input, effectivePublicKey);
-      return await this.speakAndReturn(outcome.text || 'Done.', 'add_contact', [
-        'List Contacts',
-        'Send XLM',
-      ]);
+      return await this.startAddContact({ name: e.contactName, address: e.contactAddress });
     }
 
     if (resolution.intent === 'cash_out') {
@@ -1181,8 +1465,17 @@ export class SonoraAIOrchestrator {
 
       case 'createPaymentRequest': {
         if (err) return { text: `I could not create a payment request: ${err}` };
-        const req = toolResult.result as { amount?: string; assetCode?: string };
-        this.onNavigate?.('/receive');
+        const req = toolResult.result as { amount?: string; assetCode?: string; memo?: string };
+        this.onNavigate?.({
+          pathname: '/receive',
+          params: {
+            request: '1',
+            amount: req.amount || '',
+            asset: req.assetCode || 'XLM',
+            memo: req.memo || '',
+            n: String(Date.now()),
+          },
+        });
         return {
           text: req.amount
             ? `I created a payment request for ${ProactiveGuidance.formatExactAmountForSpeech(req.amount, req.assetCode || 'XLM')}. Opening the receive screen so you can share it.`

@@ -16,6 +16,8 @@ export interface ExtractedEntities {
   contactDirection?: 'incoming' | 'outgoing';
   /** What the QR scan is for. */
   scanPurpose?: 'pay' | 'contact';
+  /** What to open on the Receive screen. */
+  receiveView?: 'qr';
   /** Requested spoken language. */
   language?: 'en' | 'pcm';
 }
@@ -110,7 +112,11 @@ export class IntentResolver {
     if (recent) {
       return { intent: 'save_recent_contact', confidence: 0.95, entities: recent, rawText };
     }
-    if (/\b(add|save|new|create)\s+(?:a\s+)?(?:new\s+)?contact\b/.test(text)) {
+    // "add a contact", "add Daniel as a contact", "I want to save a new contact", "new contact"
+    if (
+      /\b(add|save|create|store)\b.*\bcontact\b/.test(text) ||
+      /\bnew contact\b/.test(text)
+    ) {
       return {
         intent: 'add_contact',
         confidence: 0.9,
@@ -137,16 +143,40 @@ export class IntentResolver {
     ) {
       return { intent: 'enable_usdc', confidence: 0.95, entities: {}, rawText };
     }
-    if (
-      /\bscan\b/.test(text) &&
-      (text.includes('qr') || text.includes('code') || text.includes('address') || text.includes('contact'))
-    ) {
+    // 2.45 QR codes. Order matters: "scan the QR code" opens the camera, while
+    // "show my QR code" opens MY code for a sighted sender.
+    const mentionsQr = /\bq\s?r\b|qr code|barcode/.test(text);
+    const wantsScanner =
+      /\bscan(ner|ning)?\b/.test(text) ||
+      /\b(qr|code)\s+reader\b/.test(text) ||
+      (mentionsQr && /\b(camera|read)\b/.test(text));
+    if (wantsScanner) {
       return {
         intent: 'scan_qr',
         confidence: 0.95,
         entities: { scanPurpose: text.includes('contact') ? 'contact' : 'pay' },
         rawText,
       };
+    }
+
+    // 2.46 Payment request: "request 20 XLM", "ask for 5 USDC for rent", "create a payment link"
+    if (
+      /\b(request|invoice|bill)\b/.test(text) ||
+      text.includes('payment link') ||
+      /\bask (?:someone |somebody |them |him |her |people )?(?:to pay|for)\b/.test(text)
+    ) {
+      const entities = this.extractPaymentEntities(text);
+      delete entities.recipient;
+      if (!entities.memo) {
+        const forMatch = text.match(/\b(?:xlm|usdc|lumens?|dollars?|\d)\s+for\s+([a-z0-9][a-z0-9 _-]{0,27})$/);
+        if (forMatch) entities.memo = forMatch[1].trim();
+      }
+      return { intent: 'request_payment', confidence: 0.95, entities, rawText };
+    }
+
+    // 2.47 Show my QR code to a sighted sender
+    if (mentionsQr && /\b(show|display|my|sighted|share|present|bring|open|see)\b/.test(text)) {
+      return { intent: 'receive_funds', confidence: 0.95, entities: { receiveView: 'qr' }, rawText };
     }
 
     // 2.45 Restore an existing wallet from a recovery phrase
@@ -477,8 +507,10 @@ export class IntentResolver {
     }
 
     const filler = new Set([
-      'add', 'save', 'new', 'create', 'a', 'contact', 'as', 'with', 'address', 'named',
-      'called', 'for', 'the', 'their', 'his', 'her', 'is', 'and', 'please',
+      'add', 'save', 'new', 'create', 'store', 'a', 'an', 'contact', 'as', 'with', 'address', 'named',
+      'called', 'for', 'the', 'their', 'his', 'her', 'is', 'and', 'please', 'i', 'want', 'to',
+      'would', 'like', 'need', 'can', 'you', 'me', 'help', 'my', 'person', 'someone', 'somebody',
+      "i'd", "let's", 'lets', 'go', 'ahead', 'contacts', 'list', 'in', 'into', 'of', 'friend',
     ]);
     const nameWords = rest
       .replace(/[.,!?]/g, ' ')

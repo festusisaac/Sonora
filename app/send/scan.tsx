@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { AppState, Linking, StyleSheet, View } from 'react-native';
 import { Screen, ScreenHeader, SText, Notice } from '../../src/components/sonora/Primitives';
 import { Button } from '../../src/components/sonora/Button';
 import { Icon } from '../../src/components/sonora/Icon';
@@ -10,6 +10,9 @@ import { parsePaymentQr } from '../../src/services/stellar/sep7';
 import { ProactiveGuidance } from '../../src/services/ai/proactiveGuidance';
 import { HapticsService } from '../../src/services/device/haptics';
 import { TTSService } from '../../src/services/speech/tts';
+import { VoiceLoop } from '../../src/services/speech/voiceLoop';
+import { ScreenCommands } from '../../src/services/ai/screenCommands';
+import { SonoraAIOrchestrator } from '../../src/services/ai/SonoraAIOrchestrator';
 import { colors } from '../../src/theme/colors';
 
 const SEARCH_TICK_MS = 2500;
@@ -26,13 +29,65 @@ const SPOKEN_HINT_EVERY_TICKS = 4; // ~10 seconds
 export default function ScanScreen() {
   const { purpose } = useLocalSearchParams<{ purpose?: string }>();
   const forContact = purpose === 'contact';
-  const [permission, requestPermission] = useCameraPermissions();
+  const [permission, requestPermission, getPermission] = useCameraPermissions();
   const [torchOn, setTorchOn] = useState(false);
   const [announcement, setAnnouncement] = useState('');
   const lockedRef = useRef(false);
   const ticksRef = useRef(0);
 
   const granted = Boolean(permission?.granted);
+  /** Android stops showing the camera question after the user refused it. */
+  const blocked = Boolean(permission && !permission.granted && !permission.canAskAgain);
+
+  const askForCamera = useCallback(async () => {
+    if (blocked) {
+      await TTSService.speak(
+        'I am opening SONORA settings. Choose Permissions, then Camera, then Allow only while using the app. Then come back to SONORA.'
+      );
+      await Linking.openSettings().catch(() => {});
+      return;
+    }
+    await TTSService.speak(
+      'Your phone will now ask about the camera. Choose While using the app. It is the first button.'
+    );
+    // Keep the microphone off while the system question is open
+    const res = await VoiceLoop.whileSystemPrompt(() => requestPermission());
+    if (!res.granted) {
+      const msg = res.canAskAgain
+        ? 'Camera access was not allowed. Say allow camera to try again, or type the address on the send screen instead.'
+        : 'Camera access is turned off for SONORA. Say open settings to turn it on, or type the address on the send screen instead.';
+      setAnnouncement(msg);
+      await TTSService.speak(msg);
+    }
+  }, [blocked, requestPermission]);
+
+  // Without camera access: explain, and let the user answer by voice
+  const spokenIntroRef = useRef('');
+  useEffect(() => {
+    if (!permission || granted) return;
+    const intro = blocked
+      ? 'To scan QR codes, SONORA needs the camera, but camera access is turned off. Say open settings, or double tap Open settings at the bottom of the screen.'
+      : 'To scan QR codes, SONORA needs your camera. It only reads the code; nothing is recorded. Say allow camera, or double tap Allow camera at the bottom of the screen.';
+    // Speak each explanation once (not again after the user answers the phone's question)
+    if (spokenIntroRef.current !== intro) {
+      spokenIntroRef.current = intro;
+      void TTSService.speak(intro);
+    }
+    return ScreenCommands.register(
+      'scan-camera-permission',
+      /^(yes|ok|okay|sure|go ahead|allow|allow it|open settings|go to settings)$|\b(allow|enable|grant|turn on|give)\b.*\b(camera|access|permission|it)\b/,
+      () => askForCamera()
+    );
+  }, [permission, granted, blocked, askForCamera]);
+
+  // Coming back from phone settings: check the camera permission again
+  useEffect(() => {
+    if (granted) return;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void getPermission();
+    });
+    return () => sub.remove();
+  }, [granted, getPermission]);
 
   // Opening instructions
   useEffect(() => {
@@ -71,16 +126,10 @@ export default function ScanScreen() {
       await HapticsService.notificationSuccess();
 
       if (forContact) {
-        const who = request.isFederation
-          ? request.destination
-          : `an address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(request.destination)}`;
-        const msg = `Code found: ${who}. Opening contacts. Type the person's name, then double tap Save Contact.`;
-        setAnnouncement(msg);
-        await TTSService.speak(msg);
-        router.replace({
-          pathname: '/contacts' as any,
-          params: { address: request.destination, fromScan: '1' },
-        });
+        // Back to the Contacts form (the one that opened the scanner, if any); the
+        // assistant then asks for the name, or reads the address back to confirm.
+        router.dismissTo('/contacts' as never);
+        void SonoraAIOrchestrator.getInstance().contactAddressFound(request.destination);
         return;
       }
 
@@ -130,19 +179,15 @@ export default function ScanScreen() {
         footer={
           <View style={styles.footer}>
             <Button
-              label="Allow camera"
+              label={blocked ? 'Open settings' : 'Allow camera'}
               size="large"
               icon="scan"
-              accessibilityHint="Shows the system prompt to allow camera access for QR scanning"
-              onPress={async () => {
-                const res = await requestPermission();
-                if (!res.granted) {
-                  const msg =
-                    'Camera access was not allowed. You can enable it in your phone settings, or type the address on the send screen instead.';
-                  setAnnouncement(msg);
-                  await TTSService.speak(msg);
-                }
-              }}
+              accessibilityHint={
+                blocked
+                  ? 'Opens SONORA settings, where you can turn on the camera'
+                  : 'Shows the phone question to allow camera access for QR scanning'
+              }
+              onPress={() => void askForCamera()}
             />
           </View>
         }

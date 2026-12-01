@@ -1,4 +1,5 @@
 import * as LocalAuthentication from 'expo-local-authentication';
+import { VoiceLoop } from '../speech/voiceLoop';
 import { BiometricAuthStatus } from '../../types/wallet';
 
 /**
@@ -84,18 +85,33 @@ export class DeviceAuthenticationService {
         return { success: false, error: this.NO_SCREEN_LOCK_MESSAGE };
       }
 
-      const result = await LocalAuthentication.authenticateAsync({
-        promptMessage,
-        cancelLabel: 'Cancel',
-        disableDeviceFallback: false, // Allows device PIN/pattern as fallback
-      });
+      // The microphone must stay off while the prompt is open: starting speech
+      // recognition (e.g. after SONORA finishes talking) makes Android close it.
+      const release = await VoiceLoop.holdForSystemPrompt();
+      let result: LocalAuthentication.LocalAuthenticationResult;
+      try {
+        result = await LocalAuthentication.authenticateAsync({
+          promptMessage,
+          cancelLabel: 'Cancel',
+          disableDeviceFallback: false, // Allows device PIN/pattern as fallback
+        });
+      } finally {
+        release();
+      }
 
       if (result.success) {
         return { success: true };
       }
 
-      if (result.error === 'user_cancel' || result.error === 'app_cancel' || result.error === 'system_cancel') {
+      if (result.error === 'user_cancel') {
         return { success: false, error: 'Authentication cancelled by user.' };
+      }
+      // The phone closed the prompt (another app or system screen took over): not the user
+      if (result.error === 'app_cancel' || result.error === 'system_cancel') {
+        return {
+          success: false,
+          error: 'The fingerprint prompt was closed by the phone before you could answer. Please try again.',
+        };
       }
 
       if (result.error === 'not_enrolled' || result.error === 'passcode_not_set') {

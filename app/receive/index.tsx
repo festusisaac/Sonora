@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Pressable, Share, StyleSheet, TextInput, View } from 'react-native';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import {
   Screen,
@@ -43,16 +43,37 @@ const ExpandRow: React.FC<{ icon: IconName; label: string; open: boolean; onPres
   </Pressable>
 );
 
+/** SEP-0007 payment request link. */
+function buildRequestUri(address: string, amount: string, asset: 'XLM' | 'USDC', memo: string): string {
+  let uri = `web+stellar:pay?destination=${address}`;
+  if (amount.trim()) uri += `&amount=${encodeURIComponent(amount.trim())}`;
+  if (asset !== 'XLM') {
+    // SEP-7 requires the issuer for non-native assets
+    uri += `&asset_code=${encodeURIComponent(asset)}&asset_issuer=${encodeURIComponent(ENV.usdcIssuer)}`;
+  }
+  if (memo.trim()) uri += `&memo=${encodeURIComponent(memo.trim())}&memo_type=MEMO_TEXT`;
+  return uri;
+}
+
 /** 30 Receive */
 export default function ReceiveScreen() {
   const { publicKey } = useWalletStore();
+  // Opened by voice: "show my QR code" (view=qr) or "request 20 XLM" (request=1 + details).
+  // The assistant already said what is on screen, so nothing is spoken here.
+  const params = useLocalSearchParams<{ view?: string; request?: string; amount?: string; asset?: string; memo?: string }>();
+  const fromVoiceRequest = params.request === '1';
+  const voiceAsset: 'XLM' | 'USDC' = params.asset?.toUpperCase() === 'USDC' ? 'USDC' : 'XLM';
   const [announcement, setAnnouncement] = useState('');
-  const [showQr, setShowQr] = useState(false);
-  const [showRequest, setShowRequest] = useState(false);
-  const [reqAmount, setReqAmount] = useState('');
-  const [reqMemo, setReqMemo] = useState('');
-  const [reqAsset, setReqAsset] = useState<'XLM' | 'USDC'>('XLM');
-  const [generatedUri, setGeneratedUri] = useState<string | null>(null);
+  const [showQr, setShowQr] = useState(params.view === 'qr');
+  const [showRequest, setShowRequest] = useState(fromVoiceRequest);
+  const [reqAmount, setReqAmount] = useState(fromVoiceRequest ? params.amount ?? '' : '');
+  const [reqMemo, setReqMemo] = useState(fromVoiceRequest ? params.memo ?? '' : '');
+  const [reqAsset, setReqAsset] = useState<'XLM' | 'USDC'>(fromVoiceRequest ? voiceAsset : 'XLM');
+  const [generatedUri, setGeneratedUri] = useState<string | null>(() =>
+    fromVoiceRequest && publicKey
+      ? buildRequestUri(publicKey, params.amount ?? '', voiceAsset, params.memo ?? '')
+      : null
+  );
 
   const address = publicKey || '';
 
@@ -95,13 +116,7 @@ export default function ReceiveScreen() {
   };
 
   const createRequest = async () => {
-    let uri = `web+stellar:pay?destination=${address}`;
-    if (reqAmount.trim()) uri += `&amount=${encodeURIComponent(reqAmount.trim())}`;
-    if (reqAsset !== 'XLM') {
-      // SEP-7 requires the issuer for non-native assets
-      uri += `&asset_code=${encodeURIComponent(reqAsset)}&asset_issuer=${encodeURIComponent(ENV.usdcIssuer)}`;
-    }
-    if (reqMemo.trim()) uri += `&memo=${encodeURIComponent(reqMemo.trim())}&memo_type=MEMO_TEXT`;
+    const uri = buildRequestUri(address, reqAmount, reqAsset, reqMemo);
     setGeneratedUri(uri);
     await HapticsService.notificationSuccess();
     const msg = `Payment request ready for ${reqAmount || 'any amount'} ${reqAsset}. Double tap Share request, or show the QR code to the sender.`;

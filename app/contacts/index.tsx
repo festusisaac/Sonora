@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, TextInput, View } from 'react-native';
-import { router, useLocalSearchParams } from 'expo-router';
+import { router } from 'expo-router';
+import { useContactDraftStore } from '../../src/store/contactDraftStore';
+import { SonoraAIOrchestrator } from '../../src/services/ai/SonoraAIOrchestrator';
 import * as Clipboard from 'expo-clipboard';
 import {
   Screen,
@@ -35,23 +37,25 @@ function initials(name: string): string {
 /** 32 Contacts */
 
 export default function ContactsScreen() {
-  // Arriving from the QR scanner with an address already read
-  const params = useLocalSearchParams<{ address?: string; fromScan?: string }>();
-  const scannedAddress = params.fromScan === '1' && params.address ? params.address : '';
   const publicKey = useWalletStore((st) => st.publicKey);
+  // The contact being added, shared with the voice conversation ("add a contact")
+  const draft = useContactDraftStore();
+  const adding = draft.active;
+  const nameInput = draft.name;
+  const addressInput = draft.address;
+  const setNameInput = draft.setName;
+  const setAddressInput = draft.setAddress;
+
+  // Leaving the Contacts screen ends an unfinished contact (opening the scanner does not)
+  useEffect(() => () => useContactDraftStore.getState().reset(), []);
 
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [query, setQuery] = useState('');
-  const [adding, setAdding] = useState(Boolean(scannedAddress));
-  const [nameInput, setNameInput] = useState('');
-  const [addressInput, setAddressInput] = useState(scannedAddress);
   const [isSaving, setIsSaving] = useState(false);
   const [isFindingSender, setIsFindingSender] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [announcement, setAnnouncement] = useState(
-    scannedAddress ? 'Address filled in from the QR code. Type the name, then double tap Save contact.' : ''
-  );
+  const [announcement, setAnnouncement] = useState('');
 
   const load = useCallback(async () => {
     setIsLoading(true);
@@ -103,9 +107,7 @@ export default function ContactsScreen() {
     try {
       const added = await ContactService.addContactFromInput(nameInput, addressInput);
       await HapticsService.notificationSuccess();
-      setNameInput('');
-      setAddressInput('');
-      setAdding(false);
+      useContactDraftStore.getState().reset();
       await load();
       await speak(
         `Saved ${added.name}, address ending in ${ProactiveGuidance.formatAddressChecksumForSpeech(added.address, 4)}. You can now say: send 5 XLM to ${added.name}.`
@@ -193,7 +195,11 @@ export default function ContactsScreen() {
             size="compact"
             variant={adding ? 'secondary' : 'primary'}
             accessibilityLabel={adding ? 'Close add contact' : 'Add a contact'}
-            onPress={() => setAdding((v) => !v)}
+            onPress={() =>
+              adding
+                ? useContactDraftStore.getState().reset()
+                : void SonoraAIOrchestrator.getInstance().startAddContact()
+            }
             style={styles.addBtn}
           />
         }

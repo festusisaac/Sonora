@@ -16,6 +16,9 @@ export type PhraseHandler = (phrase: string) => Promise<void>;
  * 2. In standby mode the microphone resumes automatically after SONORA finishes speaking.
  * 3. When TalkBack/VoiceOver is running, standby is disabled: the mic works as
  *    push-to-talk (one phrase per tap) so it never transcribes TalkBack's speech.
+ * 4. While a system prompt is open (fingerprint, device PIN, passkey) the mic stays OFF,
+ *    even when SONORA finishes speaking: starting speech recognition makes Android
+ *    close the fingerprint prompt, which looked like "cancelled by user".
  */
 class VoiceLoopController {
   private standby = false;
@@ -27,6 +30,8 @@ class VoiceLoopController {
   private readonly ERROR_RETRY_MS = 1500;
   private readonly MAX_CONSECUTIVE_ERRORS = 3;
   private consecutiveErrors = 0;
+  /** Number of open system prompts (fingerprint, PIN, passkey) holding the mic off. */
+  private holds = 0;
 
   public init(handler: PhraseHandler): void {
     this.phraseHandler = handler;
@@ -51,6 +56,37 @@ class VoiceLoopController {
         this.standby = false;
       }
     });
+  }
+
+  /**
+   * Keeps the microphone off while a system prompt is on screen. Returns a release
+   * function; call it when the prompt closes (in a finally block). Safe to nest.
+   */
+  public async holdForSystemPrompt(): Promise<() => void> {
+    this.holds++;
+    this.clearRestart();
+    await this.pauseMic();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.holds = Math.max(0, this.holds - 1);
+      if (this.holds === 0) this.scheduleResume();
+    };
+  }
+
+  /** Runs a system prompt (fingerprint, passkey) with the microphone held off. */
+  public async whileSystemPrompt<T>(prompt: () => Promise<T>): Promise<T> {
+    const release = await this.holdForSystemPrompt();
+    try {
+      return await prompt();
+    } finally {
+      release();
+    }
+  }
+
+  public isHeld(): boolean {
+    return this.holds > 0;
   }
 
   public isStandby(): boolean {
@@ -99,7 +135,7 @@ class VoiceLoopController {
   }
 
   private scheduleResume(delayMs = this.RESUME_DELAY_MS): void {
-    if (!this.standby || ScreenReaderService.isEnabled()) return;
+    if (!this.standby || ScreenReaderService.isEnabled() || this.holds > 0) return;
     this.clearRestart();
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
@@ -151,6 +187,7 @@ class VoiceLoopController {
 
   private async openMic(): Promise<void> {
     if (this.listening) return;
+    if (this.holds > 0) return; // a fingerprint / PIN / passkey prompt is open
     if (TTSService.isActive()) return; // will resume when speech ends
     const adapter = getSpeechToTextAdapter();
     this.listening = true;

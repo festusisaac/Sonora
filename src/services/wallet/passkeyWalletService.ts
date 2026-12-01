@@ -1,4 +1,5 @@
 import * as Passkeys from 'react-native-passkeys';
+import { VoiceLoop } from '../speech/voiceLoop';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { ENV } from '../../config/env';
@@ -93,13 +94,13 @@ export class PasskeyWalletService {
 
   /** Asks the passkey for its PRF secret (fingerprint / screen lock prompt). */
   private static async evaluatePrf(credentialId?: string): Promise<string> {
-    const res = await Passkeys.get({
+    const res = await VoiceLoop.whileSystemPrompt(() => Passkeys.get({
       rpId: ENV.passkeyRpId,
       challenge: randomB64url(32),
       userVerification: 'required',
       allowCredentials: credentialId ? [{ type: 'public-key', id: credentialId }] : [],
       extensions: { prf: { eval: { first: PRF_SALT } } },
-    });
+    }));
     if (!res) throw new PasskeyWalletError('Passkey cancelled. Nothing was changed.', 'cancelled');
     const first = res.clientExtensionResults?.prf?.results?.first;
     if (!first) {
@@ -119,7 +120,7 @@ export class PasskeyWalletService {
     if (await WalletKeyStorage.hasWallet()) throw new WalletExistsError();
 
     try {
-      const created = await Passkeys.create({
+      const created = await VoiceLoop.whileSystemPrompt(() => Passkeys.create({
         rp: { id: ENV.passkeyRpId, name: 'SONORA' },
         user: { id: randomB64url(16), name: 'SONORA wallet', displayName: 'SONORA Stellar wallet' },
         challenge: randomB64url(32),
@@ -133,7 +134,7 @@ export class PasskeyWalletService {
           userVerification: 'required',
         },
         extensions: { prf: { eval: { first: PRF_SALT } } },
-      });
+      }));
       if (!created) throw new PasskeyWalletError('Passkey cancelled. Nothing was changed.', 'cancelled');
 
       const prf = created.clientExtensionResults?.prf;

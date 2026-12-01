@@ -51,6 +51,7 @@ export type AIIntent =
   | 'affirm'
   | 'enable_usdc'
   | 'scan_qr'
+  | 'request_payment'
   | 'save_recent_contact'
   | 'share_receipt'
   | 'set_language'
