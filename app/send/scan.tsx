@@ -3,7 +3,7 @@ import { AppState, Linking, StyleSheet, View } from 'react-native';
 import { Screen, ScreenHeader, SText, Notice } from '../../src/components/sonora/Primitives';
 import { Button } from '../../src/components/sonora/Button';
 import { Icon } from '../../src/components/sonora/Icon';
-import { router, useLocalSearchParams } from 'expo-router';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
 import { ScreenReaderAnnouncement } from '../../src/components/accessibility/ScreenReaderAnnouncement';
 import { parsePaymentQr } from '../../src/services/stellar/sep7';
@@ -34,8 +34,18 @@ export default function ScanScreen() {
   const [announcement, setAnnouncement] = useState('');
   const lockedRef = useRef(false);
   const ticksRef = useRef(0);
+  // Voice navigation pushes the next screen on top, so this screen can stay mounted
+  // underneath. Ticks, hints and the camera only run while it is the visible screen.
+  const [focused, setFocused] = useState(true);
+  useFocusEffect(
+    useCallback(() => {
+      setFocused(true);
+      return () => setFocused(false);
+    }, [])
+  );
 
   const granted = Boolean(permission?.granted);
+  const active = granted && focused;
   /** Android stops showing the camera question after the user refused it. */
   const blocked = Boolean(permission && !permission.granted && !permission.canAskAgain);
 
@@ -64,7 +74,7 @@ export default function ScanScreen() {
   // Without camera access: explain, and let the user answer by voice
   const spokenIntroRef = useRef('');
   useEffect(() => {
-    if (!permission || granted) return;
+    if (!permission || granted || !focused) return;
     const intro = blocked
       ? 'To scan QR codes, SONORA needs the camera, but camera access is turned off. Say open settings, or double tap Open settings at the bottom of the screen.'
       : 'To scan QR codes, SONORA needs your camera. It only reads the code; nothing is recorded. Say allow camera, or double tap Allow camera at the bottom of the screen.';
@@ -78,7 +88,7 @@ export default function ScanScreen() {
       /^(yes|ok|okay|sure|go ahead|allow|allow it|open settings|go to settings)$|\b(allow|enable|grant|turn on|give)\b.*\b(camera|access|permission|it)\b/,
       () => askForCamera()
     );
-  }, [permission, granted, blocked, askForCamera]);
+  }, [permission, granted, focused, blocked, askForCamera]);
 
   // Coming back from phone settings: check the camera permission again
   useEffect(() => {
@@ -90,17 +100,19 @@ export default function ScanScreen() {
   }, [granted, getPermission]);
 
   // Opening instructions
+  const spokenReadyRef = useRef(false);
   useEffect(() => {
-    if (!granted) return;
+    if (!active || spokenReadyRef.current) return;
+    spokenReadyRef.current = true;
     const intro =
       `QR scanner ready${forContact ? ' to save a contact' : ''}. Hold your phone upright, about 20 centimeters from the code, and move it slowly. You will feel a light tap every few seconds while I search, and a strong vibration when I find it.`;
     // TTSService routes this through TalkBack automatically when a screen reader is on
     void TTSService.speak(intro);
-  }, [granted, forContact]);
+  }, [active, forContact]);
 
   // Searching feedback
   useEffect(() => {
-    if (!granted) return;
+    if (!active) return;
     const interval = setInterval(() => {
       if (lockedRef.current) return;
       ticksRef.current += 1;
@@ -115,7 +127,7 @@ export default function ScanScreen() {
       }
     }, SEARCH_TICK_MS);
     return () => clearInterval(interval);
-  }, [granted]);
+  }, [active]);
 
   const handleScanned = useCallback(async (result: BarcodeScanningResult) => {
     if (lockedRef.current) return;
@@ -245,13 +257,16 @@ export default function ScanScreen() {
         accessible={true}
         accessibilityLabel="Camera view. Point the back camera at a Stellar QR code."
       >
-        <CameraView
-          style={StyleSheet.absoluteFill}
-          facing="back"
-          enableTorch={torchOn}
-          barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-          onBarcodeScanned={handleScanned}
-        />
+        {/* Camera off while another screen is on top, so it cannot read a code in the background */}
+        {focused && (
+          <CameraView
+            style={StyleSheet.absoluteFill}
+            facing="back"
+            enableTorch={torchOn}
+            barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+            onBarcodeScanned={handleScanned}
+          />
+        )}
         {/* High-contrast frame for sighted helpers */}
         <View pointerEvents="none" style={styles.frame}>
           <View style={[styles.corner, styles.tl]} />
