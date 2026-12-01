@@ -51,6 +51,11 @@ describe('Talking over SONORA', () => {
     talking = true;
     (TTSService as unknown as { emitStart(t: string): void }).emitStart(text);
   };
+  // What TTSService does when speech finishes or is stopped
+  const endSpeech = () => {
+    talking = false;
+    (TTSService as unknown as { emitEnd(r: string): void }).emitEnd('stopped');
+  };
   const result = (transcript: string, isFinal = true) =>
     listeners.result?.({ isFinal, results: [{ transcript }] });
 
@@ -100,6 +105,8 @@ describe('Talking over SONORA', () => {
     result('change it', false);
     await jest.advanceTimersByTimeAsync(10);
     expect(TTSService.stop).toHaveBeenCalled();
+    endSpeech();
+    await jest.advanceTimersByTimeAsync(500);
     expect(ExpoSpeechRecognitionModule.start).toHaveBeenCalledTimes(1); // fresh session
     // Words heard over her voice are not acted on; the clean repeat is
     result('send 30 excellent to amina');
@@ -113,6 +120,21 @@ describe('Talking over SONORA', () => {
     await jest.advanceTimersByTimeAsync(10);
     expect(TTSService.stop).toHaveBeenCalled();
     expect(phrases).toHaveLength(0);
+  });
+
+  // Regression: the review ends with "say confirm payment"; the user's "confirm payment"
+  // right after was thrown away as her echo, and her echo made her re-read the review
+  test('after she finishes, the mic restarts clean and "confirm payment" is heard', async () => {
+    const REVIEW = 'Payment review: 30 XLM to Amina. To hear the details again, say repeat. Say confirm payment, or say cancel.';
+    (ExpoSpeechRecognitionModule.start as jest.Mock).mockClear();
+    emitStart(REVIEW);
+    endSpeech();
+    // Her echo arriving late from the old session is gone with that session
+    await jest.advanceTimersByTimeAsync(500);
+    expect(ExpoSpeechRecognitionModule.start).toHaveBeenCalledTimes(1);
+    result('confirm payment');
+    await jest.advanceTimersByTimeAsync(10);
+    expect(phrases.map((p) => p[0])).toEqual(['confirm payment']);
   });
 
   test('with "Interrupt by talking" off, the microphone pauses while she speaks', async () => {

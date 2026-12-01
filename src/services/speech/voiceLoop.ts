@@ -14,7 +14,7 @@ export interface PhraseMeta {
 
 export type PhraseHandler = (phrase: string, meta?: PhraseMeta) => Promise<void>;
 
-/** How long after SONORA stops a phrase may still contain her echo (the recognizer lags). */
+/** How long an interrupted (superseded) sentence of SONORA's still counts as possible echo. */
 const ECHO_WINDOW_MS = 2000;
 
 /**
@@ -70,7 +70,12 @@ class VoiceLoopController {
         }
       },
       onEnd: () => {
-        for (const s of this.heardSpeech) if (s.endedAt === null) s.endedAt = Date.now();
+        // The mic stayed open while she spoke, so it holds her echo ("...say confirm
+        // payment"). Restart it fresh: nothing heard over her voice is ever used, and
+        // nothing the user says after she stops is filtered.
+        const heardHer = this.heardSpeech.length > 0;
+        this.heardSpeech = [];
+        if (heardHer && this.listening) void this.pauseMic();
         this.scheduleResume();
       },
     });
@@ -148,10 +153,9 @@ class VoiceLoopController {
     this.interrupting = true;
     this.interruptedAt = Date.now();
     try {
+      // Ending her speech restarts the mic clean (see onEnd); the mic-open buzz tells
+      // the user to speak
       await TTSService.stop();
-      this.heardSpeech = [];
-      await this.pauseMic();
-      if (this.standby && this.holds === 0) await this.openMic();
     } finally {
       this.interrupting = false;
     }
@@ -269,7 +273,6 @@ class VoiceLoopController {
     await adapter.startListening(
       async (heard: string) => {
         const check = this.echoCheck();
-        let phrase = heard;
         if (check && TTSService.isActive()) {
           // Heard over SONORA's voice: never acted on as a request (it is unreliable)
           const own = removeEcho(heard, check);
@@ -280,13 +283,7 @@ class VoiceLoopController {
           if (/\bcancel\b/.test(own)) await this.phraseHandler('cancel', { bargeIn: true });
           return;
         }
-        if (check) {
-          // Just after she stopped: cut off any tail of her echo
-          const own = removeEcho(heard, check);
-          if (own === null) return;
-          phrase = own;
-        }
-        phrase = fixTranscript(phrase);
+        const phrase = fixTranscript(heard);
         const bargeIn = Date.now() - this.interruptedAt < 15_000;
         this.consecutiveErrors = 0;
         if (useAIStore.getState().micStatus !== 'ok') useAIStore.getState().setMicStatus('ok');
