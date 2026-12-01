@@ -25,7 +25,9 @@ const DEFAULTS: VoicePreferences = {
   hapticsEnabled: true,
   speakMoney: 'always',
   clipboardSuggestions: true,
-  interruptByVoice: true,
+  // Off by default: phones give the speech recognizer no echo cancellation, so SONORA's
+  // own voice (spelled addresses especially) could cut her off. Tapping Talk always works.
+  interruptByVoice: false,
 };
 
 type Listener = (prefs: VoicePreferences) => void;

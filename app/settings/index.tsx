@@ -314,7 +314,7 @@ export default function SettingsScreen() {
         />
         <Row
           title="Interrupt by talking"
-          detail="Talk over me while I am speaking, and I will stop and listen"
+          detail="Say stop or wait while I am speaking, and I will stop and listen. Works best with earphones"
           value={
             <Toggle
               label="Interrupt by talking"
@@ -323,7 +323,7 @@ export default function SettingsScreen() {
                 void VoicePrefs.set('interruptByVoice', v);
                 void confirm(
                   v
-                    ? 'You can now talk over me. I will stop and listen. This needs Continuous conversation on.'
+                    ? 'Say stop or wait while I am talking, and I will stop and listen. This works best with earphones, and needs Continuous conversation on.'
                     : 'I will finish speaking before I listen. You can still tap Talk to stop me.'
                 );
               }}

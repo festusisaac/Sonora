@@ -33,10 +33,13 @@ describe('Telling the user apart from SONORA\'s echo', () => {
     expect(removeEcho('wait', speaking)).toBe('wait');
   });
 
-  test('she is cut off by a stop word or two of the user\'s own words, not by her echo', () => {
+  test('she is cut off only by a clear stop word, never by her echo', () => {
     expect(shouldInterrupt('stop', speaking)).toBe(true);
     expect(shouldInterrupt('hold on', speaking)).toBe(true);
-    expect(shouldInterrupt('check my', speaking)).toBe(true);
+    expect(shouldInterrupt('wait a minute', speaking)).toBe(true);
+    // Her own spelled-out address, misheard, must not cut her off
+    expect(shouldInterrupt('gee a you bee ending in kay are age', speaking)).toBe(false);
+    expect(shouldInterrupt('check my', speaking)).toBe(false);
     expect(shouldInterrupt('your balance is', speaking)).toBe(false);
     expect(shouldInterrupt('check', speaking)).toBe(false);
   });
@@ -62,6 +65,7 @@ describe('Talking over SONORA', () => {
   beforeEach(async () => {
     jest.useFakeTimers();
     VoicePrefs.__reset();
+    await VoicePrefs.set('interruptByVoice', true);
     talking = false;
     phrases.length = 0;
     (ExpoSpeechRecognitionModule.addListener as jest.Mock).mockImplementation((name: string, cb: Listener) => {
@@ -102,7 +106,7 @@ describe('Talking over SONORA', () => {
   test('talking over her stops her at once, and the mic restarts clean for the request', async () => {
     (ExpoSpeechRecognitionModule.start as jest.Mock).mockClear();
     emitStart(SAYING);
-    result('change it', false);
+    result('wait', false);
     await jest.advanceTimersByTimeAsync(10);
     expect(TTSService.stop).toHaveBeenCalled();
     endSpeech();
@@ -114,12 +118,20 @@ describe('Talking over SONORA', () => {
     expect(phrases).toEqual([['send 30 XLM to amina', { bargeIn: true }]]);
   });
 
-  test('words heard over her voice are never taken as a request', async () => {
+  test('her misheard echo neither cuts her off nor counts as a request', async () => {
     emitStart(SAYING);
+    result('payment review gee a you bee', false);
     result('lumens send moaning to a mina');
     await jest.advanceTimersByTimeAsync(10);
-    expect(TTSService.stop).toHaveBeenCalled();
+    expect(TTSService.stop).not.toHaveBeenCalled();
     expect(phrases).toHaveLength(0);
+  });
+
+  test('"Interrupt by talking" is off by default (the mic pauses while she speaks)', async () => {
+    VoicePrefs.__reset();
+    expect(VoicePrefs.get().interruptByVoice).toBe(false);
+    emitStart(SAYING);
+    expect(VoiceLoop.isListening()).toBe(false);
   });
 
   // Regression: the review ends with "say confirm payment"; the user's "confirm payment"

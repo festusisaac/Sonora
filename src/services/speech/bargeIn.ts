@@ -82,10 +82,8 @@ export function removeEcho(heard: string, check: EchoCheck): string | null {
  * and her own voice do not cut her off.
  */
 export function shouldInterrupt(partial: string, check: EchoCheck): boolean {
-  if (isInterruptPhrase(partial)) return true;
-  // Her echo is often misheard, so it does not match her words exactly. Count only
-  // words she is not saying at all; two of those means the user is talking.
-  const hers = new Set(check.spokenTexts.flatMap(speechWords));
-  const own = speechWords(partial).filter((w) => !hers.has(w));
-  return own.length >= 2;
+  // Only a clear stop word. Her echo is often misheard ("G A U B" comes back as
+  // "gee a you bee"), so "words she did not say" cut her off by mistake.
+  void check;
+  return isInterruptPhrase(partial);
 }
