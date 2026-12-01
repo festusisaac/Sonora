@@ -1,5 +1,17 @@
 import { ExpoSpeechRecognitionModule } from 'expo-speech-recognition';
 import { LanguageService } from '../i18n/language';
+import { ContactService } from '../contacts/contactService';
+import { WALLET_VOCABULARY } from './transcriptFixes';
+
+/** Wallet words plus the user's contact names, so the recognizer expects them. */
+async function recognitionVocabulary(): Promise<string[]> {
+  try {
+    const names = (await ContactService.getContacts()).map((c) => c.name).slice(0, 50);
+    return [...WALLET_VOCABULARY, ...names];
+  } catch {
+    return WALLET_VOCABULARY;
+  }
+}
 
 /**
  * Speech-To-Text Adapter Interface
@@ -61,6 +73,8 @@ export class NativeSpeechToTextAdapter implements ISpeechToTextAdapter {
         );
       }
 
+      const vocabulary = await recognitionVocabulary();
+
       // Cleanup existing listeners if any
       this.cleanup();
 
@@ -101,6 +115,8 @@ export class NativeSpeechToTextAdapter implements ISpeechToTextAdapter {
         interimResults: true,
         maxAlternatives: 1,
         continuous: true,
+        // Biases recognition toward "XLM", "USDC" and contact names (Android 13+)
+        contextualStrings: vocabulary,
       });
     } catch (err: unknown) {
       const error =

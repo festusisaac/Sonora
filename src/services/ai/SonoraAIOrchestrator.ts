@@ -25,6 +25,7 @@ import { LanguageService } from '../i18n/language';
 import { VoicePrefs } from '../preferences/voicePreferences';
 import { say } from '../i18n/phrases';
 import { ContactService } from '../contacts/contactService';
+import { StellarFederationService } from '../stellar/stellarFederationService';
 import { ScreenCommands } from './screenCommands';
 import { useContactDraftStore } from '../../store/contactDraftStore';
 import { StellarTransactionHistoryService } from '../stellar/stellarTransactionHistoryService';
@@ -685,7 +686,7 @@ export class SonoraAIOrchestrator {
 
       // 4. State Machine: awaiting review
       if (currentStep === 'awaiting_review' && !escapesWorkflow) {
-        return await this.handleReviewStep(resolution);
+        return await this.handleReviewStep(resolution, input, effectivePublicKey);
       }
 
       // Confirmation words with nothing waiting for confirmation
@@ -824,6 +825,17 @@ export class SonoraAIOrchestrator {
     }
     if (resolution.entities.memo) updates.memo = resolution.entities.memo;
 
+    // Answering "Who should I send it to?" with just a name ("Daniel"), an address,
+    // or "amina star lobstr dot co"
+    if (!updates.recipient && !this.contextManager.getDraft().recipient) {
+      const answer = input.trim().replace(/[.!?]+$/, '').replace(/^(?:to|it'?s|send (?:it )?to)\s+/i, '');
+      const spokenFed = StellarFederationService.normalizeSpoken(answer);
+      if (/^G[A-Z2-7]{55}$/.test(answer.toUpperCase())) updates.recipient = answer.toUpperCase();
+      else if (StellarFederationService.isFederationAddress(answer)) updates.recipient = answer;
+      else if (StellarFederationService.isFederationAddress(spokenFed)) updates.recipient = spokenFed;
+      else if (answer.length >= 2 && (await ContactService.findContacts(answer)).length > 0) updates.recipient = answer;
+    }
+
     this.contextManager.updateDraft(updates);
     return await this.continuePaymentDraft(effectivePublicKey);
   }
@@ -862,7 +874,11 @@ export class SonoraAIOrchestrator {
     return await this.executePaymentPreparation(effectivePublicKey);
   }
 
-  private async handleReviewStep(resolution: IntentResolutionResult): Promise<AIResponse> {
+  private async handleReviewStep(
+    resolution: IntentResolutionResult,
+    input: string,
+    effectivePublicKey: string | null | undefined
+  ): Promise<AIResponse> {
     const store = useAIStore.getState();
     const draft = this.contextManager.getDraft();
 
@@ -893,14 +909,104 @@ export class SonoraAIOrchestrator {
       };
     }
 
-    const review = ProactiveGuidance.formatReviewSummary(draft);
-    await this.speak(review);
+    // "Change it to Amina", "make it 20", "send it to Daniel instead": update the
+    // payment and prepare a fresh review, instead of reading the old one again
+    const change = await this.reviewChangeFromSpeech(resolution, input);
+    if (change) {
+      if (change.askFor) {
+        // Back to collecting details, keeping everything except the part being changed
+        const { recipient, recipientName, amount, asset, memo } = draft;
+        this.contextManager.startPaymentWorkflow(
+          change.askFor === 'recipient' ? { amount, asset, memo } : { recipient, recipientName, asset, memo }
+        );
+        useTransactionStore.getState().clearTransaction();
+        store.setWorkflowStep('collecting_payment_details');
+        store.setActiveDraft(this.contextManager.getDraft());
+        const prompt =
+          change.askFor === 'recipient'
+            ? 'Okay. Who should I send it to? Say a contact name, or say list contacts.'
+            : 'Okay. How much should I send?';
+        await this.speak(prompt);
+        return {
+          text: prompt,
+          intent: 'send_payment',
+          workflowState: 'collecting_payment_details',
+          suggestedQuickReplies: ['Cancel'],
+        };
+      }
+      this.contextManager.updateDraft(change.updates);
+      useTransactionStore.getState().clearTransaction();
+      return await this.continuePaymentDraft(effectivePublicKey);
+    }
+
+    // "Repeat" (or anything unclear on the first try) reads the whole review again;
+    // otherwise a short reminder, so the user is not buried in the full review
+    if (resolution.intent === 'repeat' || /\b(repeat|again|read it|what was)\b/.test(input.toLowerCase())) {
+      const review = ProactiveGuidance.formatReviewSummary(draft);
+      await this.speak(review);
+      return { text: review, intent: 'send_payment', workflowState: 'awaiting_review', suggestedQuickReplies: ['Confirm Payment', 'Cancel'] };
+    }
+    const who = draft.recipientName || 'this address';
+    const short = `I did not catch a change. The payment of ${ProactiveGuidance.formatExactAmountForSpeech(draft.amount || '0', draft.asset || 'XLM')} to ${who} is still waiting. Say confirm payment, change the amount, change the recipient, repeat, or cancel.`;
+    await this.speak(short);
     return {
-      text: review,
+      text: short,
       intent: 'send_payment',
       workflowState: 'awaiting_review',
-      suggestedQuickReplies: ['Confirm Payment', 'Cancel'],
+      suggestedQuickReplies: ['Confirm Payment', 'Repeat', 'Cancel'],
     };
+  }
+
+  /**
+   * Reads a change request on the payment review: a new amount, recipient or asset, or
+   * a request to change one without saying the new value. Null when it is not a change.
+   */
+  private async reviewChangeFromSpeech(
+    resolution: IntentResolutionResult,
+    input: string
+  ): Promise<{ updates: Partial<PaymentDraftContext>; askFor?: undefined } | { askFor: 'recipient' | 'amount'; updates?: undefined } | null> {
+    const lower = input.toLowerCase().replace(/[.,!?]/g, ' ').replace(/\s+/g, ' ').trim();
+    const draft = this.contextManager.getDraft();
+    const updates: Partial<PaymentDraftContext> = {};
+
+    // New amount: from the resolver, or "make it 20", "change the amount to 20"
+    const amount = resolution.entities.amount || lower.match(/\b(\d+(?:\.\d{1,7})?)\b/)?.[1];
+    if (amount && amount !== draft.amount) updates.amount = amount;
+
+    if (/\b(usdc|dollars?)\b/.test(lower) && draft.asset !== 'USDC') updates.asset = 'USDC';
+    else if (/\b(xlm|lumens?)\b/.test(lower) && draft.asset === 'USDC') updates.asset = 'XLM';
+
+    // New recipient: a G-address, the resolver's recipient, or "to <name>" that is a saved contact
+    const gAddress = input.match(/\bG[A-Z2-7]{55}\b/)?.[0];
+    let recipient: string | undefined = gAddress;
+    const said = resolution.entities.recipient?.trim();
+    if (!recipient && said) {
+      if (StellarFederationService.isFederationAddress(said)) recipient = said;
+      else if (/[a-z]/i.test(said) && (await ContactService.findContacts(said)).length > 0) recipient = said;
+    }
+    if (!recipient) {
+      const name = lower
+        .match(/\b(?:to|for|pay)\s+([a-z][a-z' -]{1,30})$/)?.[1]
+        ?.replace(/\b(instead|please|now|then|rather)\b/g, '')
+        .trim();
+      if (name && !/^(another|a different|someone|somebody|the|a)\b/.test(name)) {
+        const matches = await ContactService.findContacts(name);
+        if (matches.length > 0) recipient = name;
+      }
+    }
+    if (recipient && recipient.toLowerCase() !== (draft.recipientName || draft.recipient || '').toLowerCase()) {
+      updates.recipient = recipient;
+      updates.recipientName = undefined;
+    }
+
+    if (Object.keys(updates).length > 0) return { updates };
+
+    // "Change the recipient", "another contact", "wrong person": ask who
+    if (/\b(another|different|other|wrong|change)\b.*\b(contact|person|recipient|address|name|someone|somebody)\b/.test(lower)) {
+      return { askFor: 'recipient' };
+    }
+    if (/\b(change|different|wrong)\b.*\bamount\b/.test(lower)) return { askFor: 'amount' };
+    return null;
   }
 
   // ---------------------------------------------------------------------------

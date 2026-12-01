@@ -4,7 +4,8 @@ import { ScreenReaderService } from '../accessibility/screenReader';
 import { HapticsService } from '../device/haptics';
 import { useAIStore } from '../../store/aiStore';
 import { VoicePrefs } from '../preferences/voicePreferences';
-import { removeEcho, shouldInterrupt, type EchoCheck } from './bargeIn';
+import { isInterruptPhrase, removeEcho, shouldInterrupt, type EchoCheck } from './bargeIn';
+import { fixTranscript } from './transcriptFixes';
 
 export interface PhraseMeta {
   /** The user talked over SONORA; her speech was stopped for this phrase. */
@@ -29,9 +30,10 @@ const ECHO_WINDOW_MS = 2000;
  *    even when SONORA finishes speaking: starting speech recognition makes Android
  *    close the fingerprint prompt, which looked like "cancelled by user".
  * 5. Exception to 1 ("Interrupt by talking", on by default): in continuous conversation
- *    the mic stays open while SONORA speaks, so the user can talk over her. Her own
- *    words are filtered out of what the mic hears (bargeIn.ts), and she stops as soon
- *    as the user's own words come through.
+ *    the mic stays open while SONORA speaks, ONLY to notice the user talking over her.
+ *    Phones give the speech recognizer no echo cancellation, so words heard over her
+ *    voice are unreliable ("XLM" comes out as "excellent"). So they are never acted on:
+ *    she stops at once, the phone buzzes, and the mic restarts clean for the request.
  */
 class VoiceLoopController {
   private standby = false;
@@ -47,6 +49,9 @@ class VoiceLoopController {
   private holds = 0;
   /** What SONORA said while the mic stayed open, to recognise her echo. */
   private heardSpeech: { text: string; endedAt: number | null }[] = [];
+  /** When the user last talked over SONORA (the next request may arrive while her reply winds down). */
+  private interruptedAt = 0;
+  private interrupting = false;
 
   public init(handler: PhraseHandler): void {
     this.phraseHandler = handler;
@@ -131,8 +136,25 @@ class VoiceLoopController {
     if (!TTSService.isActive()) return;
     const check = this.echoCheck();
     if (!check || !shouldInterrupt(partial, check)) return;
-    void HapticsService.selection();
-    void TTSService.stop();
+    void this.interrupt();
+  }
+
+  /**
+   * The user talked over SONORA: stop her, drop the mixed-up audio, and listen again
+   * from a clean start (the mic-open buzz tells the user to speak).
+   */
+  private async interrupt(): Promise<void> {
+    if (this.interrupting) return;
+    this.interrupting = true;
+    this.interruptedAt = Date.now();
+    try {
+      await TTSService.stop();
+      this.heardSpeech = [];
+      await this.pauseMic();
+      if (this.standby && this.holds === 0) await this.openMic();
+    } finally {
+      this.interrupting = false;
+    }
   }
 
   public isHeld(): boolean {
@@ -246,22 +268,26 @@ class VoiceLoopController {
 
     await adapter.startListening(
       async (heard: string) => {
-        // Heard while SONORA was talking (or just after): keep only the user's words
         const check = this.echoCheck();
         let phrase = heard;
-        let bargeIn = false;
-        if (check) {
+        if (check && TTSService.isActive()) {
+          // Heard over SONORA's voice: never acted on as a request (it is unreliable)
           const own = removeEcho(heard, check);
-          if (own === null) return; // only SONORA's own voice
-          phrase = own;
-          if (TTSService.isActive()) {
-            bargeIn = true;
-            await TTSService.stop();
-          } else {
-            bargeIn = this.heardSpeech.length > 0;
-          }
-          this.heardSpeech = [];
+          if (own === null) return; // only her own voice
+          if (!isInterruptPhrase(heard) && !shouldInterrupt(heard, check)) return;
+          await this.interrupt();
+          // A clear "cancel" still cancels (her own "say cancel" echo comes back as "stop")
+          if (/\bcancel\b/.test(own)) await this.phraseHandler('cancel', { bargeIn: true });
+          return;
         }
+        if (check) {
+          // Just after she stopped: cut off any tail of her echo
+          const own = removeEcho(heard, check);
+          if (own === null) return;
+          phrase = own;
+        }
+        phrase = fixTranscript(phrase);
+        const bargeIn = Date.now() - this.interruptedAt < 15_000;
         this.consecutiveErrors = 0;
         if (useAIStore.getState().micStatus !== 'ok') useAIStore.getState().setMicStatus('ok');
         void HapticsService.selection();

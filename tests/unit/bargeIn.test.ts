@@ -94,12 +94,25 @@ describe('Talking over SONORA', () => {
     expect(phrases).toHaveLength(0);
   });
 
-  test('the user\'s words stop her at once and are handled', async () => {
+  test('talking over her stops her at once, and the mic restarts clean for the request', async () => {
+    (ExpoSpeechRecognitionModule.start as jest.Mock).mockClear();
     emitStart(SAYING);
-    result('check my', false);
+    result('change it', false);
+    await jest.advanceTimersByTimeAsync(10);
     expect(TTSService.stop).toHaveBeenCalled();
-    await result('ten thousand check my history');
-    expect(phrases).toEqual([['check my history', { bargeIn: true }]]);
+    expect(ExpoSpeechRecognitionModule.start).toHaveBeenCalledTimes(1); // fresh session
+    // Words heard over her voice are not acted on; the clean repeat is
+    result('send 30 excellent to amina');
+    await jest.advanceTimersByTimeAsync(10);
+    expect(phrases).toEqual([['send 30 XLM to amina', { bargeIn: true }]]);
+  });
+
+  test('words heard over her voice are never taken as a request', async () => {
+    emitStart(SAYING);
+    result('lumens send moaning to a mina');
+    await jest.advanceTimersByTimeAsync(10);
+    expect(TTSService.stop).toHaveBeenCalled();
+    expect(phrases).toHaveLength(0);
   });
 
   test('with "Interrupt by talking" off, the microphone pauses while she speaks', async () => {
